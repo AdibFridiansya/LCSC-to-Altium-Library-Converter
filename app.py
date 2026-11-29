@@ -20,6 +20,7 @@ from pathlib import Path
 from tkinter import filedialog
 
 import customtkinter as ctk
+import requests
 from PIL import Image, ImageTk
 
 from altium_builder import (
@@ -50,6 +51,7 @@ from integrator import (
 )
 from lcsc_api import (
     ComponentBundle,
+    FetchCancelledError,
     SearchHit,
     extract_lcsc_id,
     fetch_component,
@@ -454,6 +456,10 @@ class LcscToIntLibApp(ctk.CTk):
         self._current_pin_map: PinMappingResult | None = None
         self._sym_preview_ctk: ctk.CTkImage | None = None
         self._sym_fetch_seq = 0
+        self._fetch_seq = 0
+        self._active_cancel_event: threading.Event | None = None
+        self._active_http_session: requests.Session | None = None
+        self._is_fetching = False
         self.is_busy = False
         self._last_clipboard_raw = ""
         self._last_auto_lcsc = ""
@@ -757,9 +763,25 @@ class LcscToIntLibApp(ctk.CTk):
             hover_color=ALTIUM_BLUE_HOVER,
             text_color="#FFFFFF",
             font=ctk.CTkFont(family=FONT_UI, size=11, weight="bold"),
-            command=self._start_search,
+            command=self._on_search_or_cancel,
         )
-        self.search_btn.grid(row=0, column=2)
+        self.search_btn.grid(row=0, column=2, padx=(0, 6))
+
+        self.refresh_btn = ctk.CTkButton(
+            search_row,
+            text="↻",
+            width=30,
+            height=29,
+            corner_radius=2,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            fg_color=BG_BTN,
+            hover_color=BG_BTN_HOVER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_UI, size=14, weight="bold"),
+            command=self._refresh_current_fetch,
+        )
+        self.refresh_btn.grid(row=0, column=3)
 
         self.hits_frame = ctk.CTkScrollableFrame(
             search_body,
@@ -1223,7 +1245,8 @@ class LcscToIntLibApp(ctk.CTk):
                 asset = load_preview_from_intlib(intlib_path)
                 self.after(0, lambda: self._on_preview_loaded(asset))
             except Exception as exc:
-                self.after(0, lambda: self._on_preview_error(str(exc)))
+                err_msg = str(exc)
+                self.after(0, lambda m=err_msg: self._on_preview_error(m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2244,17 +2267,61 @@ class LcscToIntLibApp(ctk.CTk):
     # ------------------------------------------------------------------
     # Search & Fetch
     # ------------------------------------------------------------------
+    def _on_search_or_cancel(self) -> None:
+        if self._is_fetching:
+            self._cancel_active_fetch()
+            return
+        self._start_search()
+
+    def _cancel_active_fetch(self, silent: bool = False) -> None:
+        """Immediately abort any in-flight LCSC/EasyEDA HTTP request and unlock the UI."""
+        self._fetch_seq += 1
+        if self._active_cancel_event is not None:
+            self._active_cancel_event.set()
+            self._active_cancel_event = None
+        if self._active_http_session is not None:
+            try:
+                self._active_http_session.close()
+            except Exception:
+                pass
+            self._active_http_session = None
+        self._is_fetching = False
+        self._set_busy(False)
+        if self.current_bundle is not None:
+            self.download_btn.configure(state="normal")
+        if not silent:
+            self._set_status("Fetch cancelled — ready", STATUS_WARN)
+
+    def _refresh_current_fetch(self) -> None:
+        """Cancel any hanging/active fetch and re-fetch the current part or search query."""
+        if self._is_fetching:
+            self._cancel_active_fetch(silent=True)
+        elif self.is_busy:
+            return
+        query = self.search_var.get().strip()
+        if not query and self.current_bundle is not None:
+            query = self.current_bundle.meta.lcsc_id
+            self.search_var.set(query)
+        if not query:
+            self._set_status("Enter an LCSC part # or paste one to refresh", STATUS_WARN)
+            return
+        self._start_search()
+
     def _paste_and_search(self) -> None:
         raw = self._read_clipboard_safe().strip()
         if not raw:
             self._set_status("Clipboard is empty", STATUS_WARN)
             return
+        if self._is_fetching:
+            self._cancel_active_fetch(silent=True)
         cid = extract_lcsc_id(raw)
         self.search_var.set(cid or raw)
         self._start_search()
 
     def _start_search(self) -> None:
-        if self.is_busy:
+        if self._is_fetching:
+            self._cancel_active_fetch(silent=True)
+        elif self.is_busy:
             return
         query = self.search_var.get().strip()
         if not query:
@@ -2271,18 +2338,25 @@ class LcscToIntLibApp(ctk.CTk):
             self._start_keyword_search(query)
 
     def _start_keyword_search(self, keyword: str) -> None:
-        self._set_busy(True, f"Searching '{keyword}'...")
+        self._fetch_seq += 1
+        seq = self._fetch_seq
+        self._is_fetching = True
+        self._set_busy(True, f"Searching '{keyword}'...", fetching=True)
 
         def worker() -> None:
             try:
                 hits = search_lcsc_keyword(keyword, limit=12)
-                self.after(0, lambda: self._on_keyword_hits(keyword, hits))
+                self.after(0, lambda s=seq, h=hits: self._on_keyword_hits(s, keyword, h))
             except Exception as exc:
-                self.after(0, lambda: self._on_error(f"Search failed: {exc}"))
+                err_msg = f"Search failed: {exc}"
+                self.after(0, lambda s=seq, m=err_msg: self._on_fetch_error(s, m))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_keyword_hits(self, keyword: str, hits: list[SearchHit]) -> None:
+    def _on_keyword_hits(self, seq: int, keyword: str, hits: list[SearchHit]) -> None:
+        if seq != self._fetch_seq:
+            return
+        self._is_fetching = False
         self._set_busy(False)
         for widget in self.hits_frame.winfo_children():
             widget.destroy()
@@ -2321,27 +2395,67 @@ class LcscToIntLibApp(ctk.CTk):
         self.hits_frame.grid_forget()
 
     def _start_fetch_lcsc(self, lcsc_id: str) -> None:
-        self._set_busy(True, f"Fetching {lcsc_id} from LCSC...")
+        self._fetch_seq += 1
+        seq = self._fetch_seq
+        cancel_ev = threading.Event()
+        http_sess = requests.Session()
+        self._active_cancel_event = cancel_ev
+        self._active_http_session = http_sess
+        self._is_fetching = True
+        self._set_busy(True, f"Fetching {lcsc_id} from LCSC...", fetching=True)
         self.download_btn.configure(state="disabled")
         self.rot_z_var.set("0°")
 
         def worker() -> None:
             try:
-                bundle = fetch_component(lcsc_id, fetch_step=True, fetch_thumb=True)
+                bundle = fetch_component(
+                    lcsc_id,
+                    fetch_step=True,
+                    fetch_thumb=True,
+                    session=http_sess,
+                    cancel_event=cancel_ev,
+                )
+                if cancel_ev.is_set():
+                    return
                 metrics = (
                     inspect_step_metrics(bundle.step_bytes, bundle.step_filename)
                     if bundle.step_bytes
                     else None
                 )
-                self.after(0, lambda: self._on_component_loaded(bundle, metrics))
+                if cancel_ev.is_set():
+                    return
+                self.after(0, lambda s=seq, b=bundle, m=metrics: self._on_component_loaded(b, m, seq=s))
+            except FetchCancelledError:
+                return
             except Exception as exc:
-                self.after(0, lambda: self._on_error(str(exc)))
+                if cancel_ev.is_set():
+                    return
+                err_msg = str(exc)
+                self.after(0, lambda s=seq, m=err_msg: self._on_fetch_error(s, m))
+            finally:
+                try:
+                    http_sess.close()
+                except Exception:
+                    pass
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _on_fetch_error(self, seq: int, msg: str) -> None:
+        if seq != self._fetch_seq:
+            return
+        self._is_fetching = False
+        self._active_cancel_event = None
+        self._active_http_session = None
+        self._on_error(msg)
+
     def _on_component_loaded(
-        self, bundle: ComponentBundle, metrics: Model3DMetrics | None
+        self, bundle: ComponentBundle, metrics: Model3DMetrics | None, *, seq: int | None = None
     ) -> None:
+        if seq is not None and seq != self._fetch_seq:
+            return
+        self._is_fetching = False
+        self._active_cancel_event = None
+        self._active_http_session = None
         self._set_busy(False)
         self.current_bundle = bundle
         self.current_metrics = metrics
@@ -2464,7 +2578,8 @@ class LcscToIntLibApp(ctk.CTk):
                 )
                 self.after(0, lambda: self._on_build_done(res))
             except Exception as exc:
-                self.after(0, lambda: self._on_error(f"Build failed: {exc}"))
+                err_msg = f"Build failed: {exc}"
+                self.after(0, lambda m=err_msg: self._on_error(m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2553,11 +2668,28 @@ class LcscToIntLibApp(ctk.CTk):
     # ------------------------------------------------------------------
     # Shared Helpers
     # ------------------------------------------------------------------
-    def _set_busy(self, busy: bool, status_msg: str | None = None) -> None:
+    def _set_busy(self, busy: bool, status_msg: str | None = None, *, fetching: bool = False) -> None:
         self.is_busy = busy
-        state = "disabled" if busy else "normal"
-        self.search_btn.configure(state=state)
-        self.paste_btn.configure(state=state)
+        if busy and fetching:
+            # While fetching, turn Search into a clickable Cancel button & keep Refresh active
+            self.search_btn.configure(
+                state="normal",
+                text="Cancel",
+                fg_color="#A83B3B",
+                hover_color="#C74B4B",
+            )
+            self.paste_btn.configure(state="normal")
+            self.refresh_btn.configure(state="normal")
+        else:
+            state = "disabled" if busy else "normal"
+            self.search_btn.configure(
+                state=state,
+                text="Search",
+                fg_color=ALTIUM_BLUE,
+                hover_color=ALTIUM_BLUE_HOVER,
+            )
+            self.paste_btn.configure(state=state)
+            self.refresh_btn.configure(state=state)
         if busy:
             self.download_btn.configure(state="disabled")
         if status_msg:

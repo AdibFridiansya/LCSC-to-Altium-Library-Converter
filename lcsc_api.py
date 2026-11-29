@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -156,7 +158,7 @@ def _fetch_lcsc_product_detail(session: requests.Session, lcsc_id: str) -> dict[
     """Query LCSC's public product detail API for rich English title, attributes, and datasheet."""
     url = f"https://wmsc.lcsc.com/ftps/wm/product/detail?productCode={lcsc_id}"
     try:
-        r = session.get(url, timeout=12)
+        r = session.get(url, timeout=(5, 8))
         if r.status_code == 200:
             body = r.json()
             res = body.get("result")
@@ -167,26 +169,75 @@ def _fetch_lcsc_product_detail(session: requests.Session, lcsc_id: str) -> dict[
     return {}
 
 
-def fetch_component(lcsc_id: str, *, fetch_step: bool = True, fetch_thumb: bool = True) -> ComponentBundle:
+class FetchCancelledError(Exception):
+    """Raised when the user cancels an in-flight LCSC/EasyEDA fetch."""
+
+
+def fetch_component(
+    lcsc_id: str,
+    *,
+    fetch_step: bool = True,
+    fetch_thumb: bool = True,
+    session: requests.Session | None = None,
+    cancel_event: threading.Event | None = None,
+) -> ComponentBundle:
     """Fetch component symbol/footprint JSON and clean raw 3D STEP model from EasyEDA/LCSC."""
     cid = extract_lcsc_id(lcsc_id)
     if not cid:
         raise ValueError(f"Kode LCSC tidak valid: '{lcsc_id}' (contoh: C2040)")
 
-    session = requests.Session()
+    def _check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise FetchCancelledError("Fetch cancelled by user")
+
+    own_session = session is None
+    if session is None:
+        session = requests.Session()
     session.headers.update(HEADERS)
 
-    url = f"https://easyeda.com/api/products/{cid}/components?version=6.4.19.5"
-    resp = session.get(url, timeout=25)
-    resp.raise_for_status()
-    data = resp.json()
+    try:
+        _check_cancel()
+        url = f"https://easyeda.com/api/products/{cid}/components?version=6.4.19.5"
+        resp = None
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            _check_cancel()
+            try:
+                resp = session.get(url, timeout=(6, 15))
+                if resp.status_code >= 500 and attempt == 0:
+                    time.sleep(0.4)
+                    continue
+                resp.raise_for_status()
+                break
+            except FetchCancelledError:
+                raise
+            except Exception as exc:
+                _check_cancel()
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(0.4)
+                    continue
+                raise
+        if resp is None:
+            raise last_exc or RuntimeError("Failed to fetch component data")
 
-    result = data.get("result")
-    if not result or not isinstance(result, dict):
-        raise LookupError(f"Komponen '{cid}' tidak ditemukan di database LCSC / EasyEDA.")
+        data = resp.json()
 
-    # Also query LCSC official detail API for clean English Manufacturer, Title, Description & Photo
-    lcsc_detail = _fetch_lcsc_product_detail(session, cid)
+        result = data.get("result")
+        if not result or not isinstance(result, dict):
+            raise LookupError(f"Komponen '{cid}' tidak ditemukan di database LCSC / EasyEDA.")
+
+        _check_cancel()
+        # Also query LCSC official detail API for clean English Manufacturer, Title, Description & Photo
+        lcsc_detail = _fetch_lcsc_product_detail(session, cid)
+        _check_cancel()
+    except Exception:
+        if own_session:
+            try:
+                session.close()
+            except Exception:
+                pass
+        raise
 
     sym_ds = result.get("dataStr")
     if isinstance(sym_ds, str):
@@ -346,10 +397,12 @@ def fetch_component(lcsc_id: str, *, fetch_step: bool = True, fetch_thumb: bool 
     bundle = ComponentBundle(meta=meta, raw_result=result)
 
     # Fetch clean raw STEP directly from EasyEDA's component 3D asset server (NO PCB board!)
+    _check_cancel()
     if fetch_step and uuid_3d:
         step_url = f"{STEP_DOWNLOAD_BASE}/{uuid_3d}"
         try:
-            sr = session.get(step_url, timeout=30)
+            sr = session.get(step_url, timeout=(6, 18))
+            _check_cancel()
             if sr.status_code == 200 and len(sr.content) > 64:
                 header_probe = sr.content[:256]
                 if b"ISO-10303-21" in header_probe:
@@ -364,15 +417,24 @@ def fetch_component(lcsc_id: str, *, fetch_step: bool = True, fetch_thumb: bool 
                 bundle.warnings.append(
                     f"Model 3D STEP belum tersedia di server (HTTP {sr.status_code})."
                 )
+        except FetchCancelledError:
+            raise
         except Exception as exc:
             bundle.warnings.append(f"Gagal mengunduh model 3D STEP: {exc}")
 
     # Fetch product thumbnail for UI preview
+    _check_cancel()
     if fetch_thumb and thumb_url:
         try:
-            tr = session.get(thumb_url, timeout=10)
+            tr = session.get(thumb_url, timeout=(4, 6))
             if tr.status_code == 200 and len(tr.content) > 100:
                 bundle.thumb_bytes = tr.content
+        except Exception:
+            pass
+
+    if own_session:
+        try:
+            session.close()
         except Exception:
             pass
 
