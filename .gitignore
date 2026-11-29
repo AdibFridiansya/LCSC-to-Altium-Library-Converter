@@ -20,6 +20,9 @@ output/
 # Scratch / debug scripts
 probe_api.py
 
+# Cached Celestial Altium Library symbols (fetched on-demand from github.com/issus/altium-library)
+assets/celestial_cache/
+
 # OS files
 Thumbs.db
 .DS_Store

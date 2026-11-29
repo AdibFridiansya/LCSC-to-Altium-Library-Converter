@@ -11,6 +11,7 @@ A lightweight Windows desktop utility that converts **LCSC / EasyEDA** component
 - **Keyword & MPN Search:** Search parts directly by MPN or keyword (e.g. `HLK-20M05`, `AMS1117`, `EE16`).
 - **Clean 3D STEP Models (No PCB Slab):** Downloads raw STEP assets directly from EasyEDA's 3D endpoint and aligns XY/Z placement automatically using `wn-geometer` geometry bounds.
 - **Altium Native Schematic Styling:** Automatically formats schematic symbols to match Altium Designer conventions — IC bodies (`#FFFFB0` fill / `#800000` border), discrete/passive components (`#0000FF`), `200–300 mil` pin lengths, `100 mil` grid snapping, and clean Designator/Comment styling (`#000080`).
+- **Celestial Altium Library Symbol Override + Live Schematic Preview:** Choose between **EasyEDA** and **Celestial Altium Library** schematic symbols (fetched on-demand from `issus/altium-library` and cached locally) with live schematic preview, side-by-side comparison dialog, and automatic **Pin Safety & Polarity Remapping** (`A/K`, `+/-`, `G/D/S`, `B/C/E`) to prevent footprint pinout mismatches.
 - **ActiveBOM & Supplier Links:** Populates `Supplier 1` (`LCSC`), `Supplier Part Number 1`, `Manufacturer 1`, `Manufacturer Part Number 1`, `Supplier Currency 1`, `Supplier Unit Price 1`, `Supplier Stock 1`, and `ComponentLink1/2` (Datasheet PDF & LCSC product page).
 - **Optional Source Export:** Optionally save separate `.SchLib`, `.PcbLib`, and `.STEP` files alongside `.IntLib`, plus quick `3D Rot Z` (`0° / 90° / 180° / 270°`) adjustment.
 
@@ -57,7 +58,9 @@ pip install -r requirements.txt
 | `app.py` | Altium Dark Gray GUI (`Search` & `Integrate` tabs, clipboard monitor, 3D/2D split preview) |
 | `lcsc_api.py` | EasyEDA & LCSC API client (part metadata, search, datasheet, raw 3D STEP) |
 | `easyeda_parser.py` | EasyEDA Standard symbol & footprint parser (SVG paths, pads, slots, 3D alignment) |
-| `altium_builder.py` | Native `.SchLib`, `.PcbLib`, and `.IntLib` builder via `altium-monkey` |
+| `altium_builder.py` | Native `.SchLib`, `.PcbLib`, and `.IntLib` builder via `altium-monkey` (EasyEDA & Celestial symbols) |
+| `celestial_symbols.py` | On-demand Celestial Altium Library `.SchLib` fetcher/cache, auto-classifier, and pin-safe mapper |
+| `symbol_preview.py` | Fast 2x-supersampled Altium schematic sheet symbol preview renderer |
 | `viewer3d.py` | Fast `wn-geometer` + `numpy`/Pillow 3D STEP & 2D footprint renderer |
 | `integrator.py` | Multi-`.IntLib` extractor, sanitizer, and `.LibPkg` + `.IntLib` compiler |
 | `requirements.txt` | Python dependencies (`altium-monkey`, `requests`, `customtkinter`, `pillow`, `numpy`) |

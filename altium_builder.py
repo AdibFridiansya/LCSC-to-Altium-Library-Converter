@@ -28,6 +28,11 @@ from altium_monkey import (
     make_sch_pin,
 )
 
+from celestial_symbols import (
+    CelestialTemplate,
+    PinMappingResult,
+    load_celestial_symbol,
+)
 from easyeda_parser import (
     ParsedFootprint,
     ParsedSymbol,
@@ -58,6 +63,7 @@ class BuildResult:
     model_3d_metrics: Model3DMetrics | None = None
     extra_files: list[Path] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    symbol_source: str = "EasyEDA"
 
 
 _LAYER_MAP: dict[int, PcbLayer] = {
@@ -531,7 +537,7 @@ def _build_schlib(
         )
         symbol.add_pin(sch_pin)
 
-    # 7. Designator & Comment + BOM Parameters (Altium Dark Navy #000080)
+    # 7. Designator & Comment + BOM Parameters + Footprint Link
     body_min_x, body_min_y, body_max_x, body_max_y = _compute_symbol_bounds(
         parsed, include_pin_tips=False
     )
@@ -545,7 +551,38 @@ def _build_schlib(
     desig_y = int(round(((full_max_y if has_top_pins else body_max_y) + 80.0) / 100.0) * 100)
     comment_y = int(round(((full_min_y if has_bottom_pins else body_min_y) - 160.0) / 100.0) * 100)
 
-    prefix_clean = _sanitize_cp1252(meta.prefix, max_len=16) or "U?"
+    _attach_symbol_metadata(
+        symbol,
+        bundle=bundle,
+        symbol_display_name=symbol_display_name,
+        footprint_name=footprint_name,
+        label_x=label_x,
+        desig_y=desig_y,
+        comment_y=comment_y,
+        altium_native_style=altium_native_style,
+        prefix_override=None,
+        symbol_source_label="EasyEDA",
+    )
+
+    return schlib
+
+
+def _attach_symbol_metadata(
+    symbol,
+    *,
+    bundle: ComponentBundle,
+    symbol_display_name: str,
+    footprint_name: str,
+    label_x: int,
+    desig_y: int,
+    comment_y: int,
+    altium_native_style: bool,
+    prefix_override: str | None = None,
+    symbol_source_label: str = "EasyEDA",
+) -> None:
+    """Attach Designator, Comment, ActiveBOM Supplier Links, ComponentLinks, and Footprint."""
+    meta = bundle.meta
+    prefix_clean = _sanitize_cp1252(prefix_override or meta.prefix, max_len=16) or "U?"
     symbol.add_designator(
         prefix_clean,
         x=label_x,
@@ -590,6 +627,7 @@ def _build_schlib(
             ("Package", _sanitize_cp1252(meta.packaging or meta.package_name)),
             ("Category", _sanitize_cp1252(meta.category)),
             ("JLCPCB Part Class", _sanitize_cp1252(meta.jlcpcb_class)),
+            ("Symbol Source", _sanitize_cp1252(symbol_source_label)),
             ("Datasheet", clean_ds_url),
             ("LCSC URL", clean_lcsc_url),
         ]
@@ -605,18 +643,224 @@ def _build_schlib(
         bom_params.append((f"ComponentLink{link_idx}Description", f"LCSC Product ({meta.lcsc_id})"))
         bom_params.append((f"ComponentLink{link_idx}URL", clean_lcsc_url))
         link_idx += 1
+
     for pname, pval in bom_params:
         if pval:
             symbol.add_parameter(pname, pval, x=label_x, y=comment_y, is_hidden=True)
 
-    # 8. Footprint Implementation Link
+    # Footprint Implementation Link
     symbol.add_footprint(
         footprint_name,
         description=_sanitize_cp1252(meta.package_name, max_len=200),
         is_current=True,
     )
 
+
+def _build_celestial_schlib(
+    bundle: ComponentBundle,
+    template: CelestialTemplate,
+    pin_mapping: PinMappingResult,
+    symbol_storage_name: str,
+    symbol_display_name: str,
+    footprint_name: str,
+) -> AltiumSchLib:
+    """Clone a Celestial Altium Library symbol, remap its pins safely, and attach LCSC metadata."""
+    meta = bundle.meta
+    src_sym = load_celestial_symbol(template)
+
+    schlib = AltiumSchLib(show_comments_designators=True)
+    desc = _sanitize_cp1252(meta.description) or _sanitize_cp1252(
+        f"{meta.mpn} ({meta.package_name}) - LCSC {meta.lcsc_id}"
+    )
+    symbol = schlib.add_symbol(
+        symbol_storage_name,
+        description=desc[:240],
+        original_name=symbol_display_name,
+    )
+
+    # 1. Clone all graphic primitives (1:1 exact mils, colors, fills, line widths)
+    for r in src_sym.rectangles:
+        if getattr(r, "owner_part_id", 1) not in (0, 1):
+            continue
+        symbol.add_rectangle(
+            int(round(r.location_mils.x_mils)),
+            int(round(r.location_mils.y_mils)),
+            int(round(r.corner_mils.x_mils)),
+            int(round(r.corner_mils.y_mils)),
+            color=r.color,
+            area_color=r.area_color,
+            line_width=r.line_width or LineWidth.SMALL,
+            is_solid=bool(getattr(r, "is_solid", False)),
+        )
+
+    for pg in src_sym.polygons:
+        if getattr(pg, "owner_part_id", 1) not in (0, 1):
+            continue
+        verts = [(int(round(pt.x_mils)), int(round(pt.y_mils))) for pt in pg.points_mils]
+        if len(verts) >= 3:
+            symbol.add_polygon(
+                verts,
+                color=pg.color,
+                area_color=pg.area_color,
+                line_width=pg.line_width or LineWidth.SMALL,
+                is_solid=bool(getattr(pg, "is_solid", True)),
+            )
+
+    for pl in src_sym.polylines:
+        if getattr(pl, "owner_part_id", 1) not in (0, 1):
+            continue
+        verts = [(int(round(pt.x_mils)), int(round(pt.y_mils))) for pt in pl.points_mils]
+        if len(verts) >= 2:
+            symbol.add_polyline(
+                verts,
+                color=pl.color,
+                line_width=pl.line_width or LineWidth.SMALL,
+            )
+
+    for ln in src_sym.lines:
+        if getattr(ln, "owner_part_id", 1) not in (0, 1):
+            continue
+        symbol.add_line(
+            int(round(ln.location_mils.x_mils)),
+            int(round(ln.location_mils.y_mils)),
+            int(round(ln.corner_mils.x_mils)),
+            int(round(ln.corner_mils.y_mils)),
+            color=ln.color,
+            line_width=ln.line_width or LineWidth.SMALL,
+        )
+
+    for a in src_sym.arcs:
+        if getattr(a, "owner_part_id", 1) not in (0, 1):
+            continue
+        symbol.add_arc(
+            int(round(a.location_mils.x_mils)),
+            int(round(a.location_mils.y_mils)),
+            max(1, int(round(a.radius_mils))),
+            start_angle=float(a.start_angle),
+            end_angle=float(a.end_angle),
+            color=a.color,
+            line_width=a.line_width or LineWidth.SMALL,
+        )
+
+    for e in src_sym.ellipses:
+        if getattr(e, "owner_part_id", 1) not in (0, 1):
+            continue
+        rx = max(1, int(round(e.radius_mils)))
+        ry = max(1, int(round(e.secondary_radius_mils or e.radius_mils)))
+        symbol.add_ellipse(
+            int(round(e.location_mils.x_mils)),
+            int(round(e.location_mils.y_mils)),
+            rx,
+            ry,
+            color=e.color,
+            area_color=e.area_color,
+            line_width=e.line_width or LineWidth.SMALL,
+            is_solid=bool(getattr(e, "is_solid", False)),
+        )
+
+    for bz in src_sym.beziers:
+        if getattr(bz, "owner_part_id", 1) not in (0, 1):
+            continue
+        verts = [(int(round(pt.x_mils)), int(round(pt.y_mils))) for pt in bz.points_mils]
+        if len(verts) >= 4:
+            symbol.add_bezier(
+                verts,
+                color=bz.color,
+                line_width=bz.line_width or LineWidth.SMALL,
+            )
+
+    for lb in src_sym.labels:
+        if getattr(lb, "owner_part_id", 1) not in (0, 1) or getattr(lb, "is_hidden", False):
+            continue
+        clean_t = _sanitize_cp1252(lb.text, max_len=120)
+        if clean_t:
+            symbol.add_label(
+                clean_t,
+                int(round(lb.location_mils.x_mils)),
+                int(round(lb.location_mils.y_mils)),
+                color=lb.color,
+            )
+
+    # 2. Clone pins with SAFE REMAPPED designators matching the LCSC footprint pads!
+    orient_enum_map = {
+        0: Rotation90.DEG_0,
+        1: Rotation90.DEG_90,
+        2: Rotation90.DEG_180,
+        3: Rotation90.DEG_270,
+    }
+    for src_pin in src_sym.pins:
+        if getattr(src_pin, "owner_part_id", 1) not in (0, 1):
+            continue
+        orig_des = str(src_pin.designator or "").strip()
+        mapped_des = _sanitize_cp1252(pin_mapping.pin_map.get(orig_des, orig_des), max_len=32) or "1"
+
+        orig_name = str(src_pin.name or "").strip()
+        # Keep semantic names (G, D, S, B, C, E); for numeric passive pins, mirror mapped designator
+        if orig_name and not orig_name.isdigit() and orig_name != orig_des:
+            pin_name = _sanitize_cp1252(orig_name, max_len=64)
+        else:
+            pin_name = mapped_des
+
+        orient = orient_enum_map.get(int(src_pin.orientation) % 4, Rotation90.DEG_0)
+        sch_pin = make_sch_pin(
+            designator=mapped_des,
+            name=pin_name,
+            location_mils=SchPointMils(
+                int(round(src_pin.x_mils)),
+                int(round(src_pin.y_mils)),
+            ),
+            orientation=orient,
+            length_mils=max(10.0, float(round(src_pin.length_mils))),
+            electrical_type=PinElectrical.PASSIVE,
+            pin_color=ColorValue.from_hex("#000000"),
+            hidden=bool(getattr(src_pin, "is_hidden", False)),
+            name_visible=bool(getattr(src_pin, "show_name", False)),
+            designator_visible=bool(getattr(src_pin, "show_designator", False)),
+            owner_part_id=1,
+        )
+        symbol.add_pin(sch_pin)
+
+    # 3. Position Designator & Comment cleanly around Celestial symbol bounds
+    min_x, min_y, max_x, max_y = src_sym.get_bounds()  # DXP units (1 = 10 mil)
+    label_x = int(round((min_x * 10.0) / 100.0) * 100)
+    desig_y = int(round(((max_y * 10.0) + 100.0) / 100.0) * 100)
+    comment_y = int(round(((min_y * 10.0) - 140.0) / 100.0) * 100)
+
+    prefix_to_use = template.default_prefix or meta.prefix
+    _attach_symbol_metadata(
+        symbol,
+        bundle=bundle,
+        symbol_display_name=symbol_display_name,
+        footprint_name=footprint_name,
+        label_x=label_x,
+        desig_y=desig_y,
+        comment_y=comment_y,
+        altium_native_style=True,
+        prefix_override=prefix_to_use,
+        symbol_source_label=f"Celestial Altium Library ({template.label})",
+    )
+
     return schlib
+
+
+def build_preview_symbol(
+    bundle: ComponentBundle,
+    *,
+    altium_native_style: bool = True,
+):
+    """Build an in-memory EasyEDA AltiumSymbol for live schematic preview in the UI."""
+    meta = bundle.meta
+    parsed_sym = parse_easyeda_symbol(bundle.raw_result)
+    sym_name = _sanitize_ascii_name(meta.title or meta.mpn, meta.lcsc_id, max_len=31)
+    schlib = _build_schlib(
+        bundle,
+        parsed_sym,
+        symbol_storage_name=sym_name,
+        symbol_display_name=meta.title or meta.mpn or meta.lcsc_id,
+        footprint_name="PREVIEW_FP",
+        altium_native_style=altium_native_style,
+    )
+    return schlib.symbols[0], parsed_sym
 
 
 def _build_pcblib(
@@ -862,6 +1106,8 @@ def build_intlib(
     altium_native_style: bool = True,
     extra_rot_z_deg: float = 0.0,
     extra_z_offset_mm: float = 0.0,
+    celestial_template: CelestialTemplate | None = None,
+    celestial_pin_map: PinMappingResult | None = None,
 ) -> BuildResult:
     """Convert a fetched ComponentBundle directly into a standalone Altium .IntLib."""
     out_dir = Path(output_dir)
@@ -880,14 +1126,26 @@ def build_intlib(
     file_stem = _sanitize_filename(meta.title or meta.mpn, meta.lcsc_id)
     intlib_path = out_dir / f"{file_stem}.IntLib"
 
-    schlib = _build_schlib(
-        bundle,
-        parsed_sym,
-        symbol_storage_name=symbol_storage_name,
-        symbol_display_name=symbol_display_name,
-        footprint_name=footprint_name,
-        altium_native_style=altium_native_style,
-    )
+    symbol_source = "EasyEDA"
+    if celestial_template is not None and celestial_pin_map is not None and celestial_pin_map.ok:
+        schlib = _build_celestial_schlib(
+            bundle,
+            celestial_template,
+            celestial_pin_map,
+            symbol_storage_name=symbol_storage_name,
+            symbol_display_name=symbol_display_name,
+            footprint_name=footprint_name,
+        )
+        symbol_source = f"Celestial: {celestial_template.label}"
+    else:
+        schlib = _build_schlib(
+            bundle,
+            parsed_sym,
+            symbol_storage_name=symbol_storage_name,
+            symbol_display_name=symbol_display_name,
+            footprint_name=footprint_name,
+            altium_native_style=altium_native_style,
+        )
     pcblib, metrics = _build_pcblib(
         bundle,
         parsed_fp,
@@ -940,4 +1198,5 @@ def build_intlib(
         model_3d_metrics=metrics,
         extra_files=extra_files,
         warnings=warnings_list,
+        symbol_source=symbol_source,
     )

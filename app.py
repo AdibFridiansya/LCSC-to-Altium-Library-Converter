@@ -26,9 +26,21 @@ from altium_builder import (
     BuildResult,
     Model3DMetrics,
     build_intlib,
+    build_preview_symbol,
     inspect_step_metrics,
     suggested_intlib_filename,
 )
+from celestial_symbols import (
+    CELESTIAL_TEMPLATES,
+    TEMPLATES_BY_LABEL,
+    CelestialTemplate,
+    PinMappingResult,
+    get_celestial_cache_path,
+    load_celestial_symbol,
+    resolve_pin_mapping,
+    suggest_celestial_template,
+)
+from easyeda_parser import parse_easyeda_footprint
 from integrator import (
     IntegrateResult,
     IntLibFileInfo,
@@ -43,6 +55,7 @@ from lcsc_api import (
     fetch_component,
     search_lcsc_keyword,
 )
+from symbol_preview import render_symbol_preview
 from viewer3d import (
     PreviewAsset,
     load_preview_from_intlib,
@@ -109,6 +122,7 @@ def _load_config() -> dict:
         "auto_clipboard": True,
         "save_sources": False,
         "altium_native_style": True,
+        "auto_celestial": True,
     }
 
 
@@ -413,8 +427,8 @@ class LcscToIntLibApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         self.title("LCSC Part Importer — Altium Designer")
-        self.geometry("920x700")
-        self.minsize(780, 620)
+        self.geometry("1000x730")
+        self.minsize(880, 650)
         self.configure(fg_color=BG_WINDOW)
         self._apply_window_icon()
         # CustomTkinter overrides iconbitmap ~200ms after init; re-apply cleanly
@@ -431,6 +445,15 @@ class LcscToIntLibApp(ctk.CTk):
         self.current_bundle: ComponentBundle | None = None
         self.current_metrics: Model3DMetrics | None = None
         self.current_thumb_ctk: ctk.CTkImage | None = None
+        self.current_parsed_sym = None
+        self.current_parsed_fp = None
+        self.current_easyeda_sym = None
+        self.current_celestial_sym = None
+        self._symbol_source: str = "easyeda"  # "easyeda" | "celestial"
+        self._selected_celestial_tpl: CelestialTemplate | None = None
+        self._current_pin_map: PinMappingResult | None = None
+        self._sym_preview_ctk: ctk.CTkImage | None = None
+        self._sym_fetch_seq = 0
         self.is_busy = False
         self._last_clipboard_raw = ""
         self._last_auto_lcsc = ""
@@ -752,17 +775,18 @@ class LcscToIntLibApp(ctk.CTk):
         comp_outer, comp_body = self._make_section(parent, "Component Properties")
         comp_outer.grid(row=1, column=0, padx=8, pady=4, sticky="ew")
         comp_body.grid_columnconfigure(1, weight=1)
+        comp_body.grid_columnconfigure(2, weight=0)
 
         self.thumb_box = ctk.CTkFrame(
             comp_body,
-            width=152,
-            height=152,
+            width=144,
+            height=144,
             corner_radius=2,
             fg_color="#FFFFFF",
             border_width=1,
             border_color=BORDER_INPUT,
         )
-        self.thumb_box.grid(row=0, column=0, padx=(10, 14), pady=10, sticky="nw")
+        self.thumb_box.grid(row=0, column=0, padx=(10, 12), pady=10, sticky="nw")
         self.thumb_box.grid_propagate(False)
 
         self.thumb_label = ctk.CTkLabel(
@@ -861,12 +885,126 @@ class LcscToIntLibApp(ctk.CTk):
                 text="—",
                 anchor="w",
                 justify="left",
-                wraplength=580,
+                wraplength=390,
                 font=ctk.CTkFont(family=FONT_UI, size=11),
                 text_color=TEXT_PRIMARY,
             )
             val_lbl.grid(row=row_i, column=1, pady=1, sticky="ew")
             self._prop_labels[key] = val_lbl
+
+        # Right-hand Schematic Symbol Preview & Source Selector Card (EasyEDA vs Celestial)
+        sym_card = ctk.CTkFrame(
+            comp_body,
+            width=236,
+            fg_color=BG_ROW_ALT,
+            corner_radius=2,
+            border_width=1,
+            border_color=BORDER_PANEL,
+        )
+        sym_card.grid(row=0, column=2, padx=(0, 10), pady=8, sticky="ns")
+        sym_card.grid_propagate(False)
+        sym_card.grid_columnconfigure(0, weight=1)
+
+        sym_hdr = ctk.CTkFrame(sym_card, fg_color="transparent")
+        sym_hdr.grid(row=0, column=0, padx=5, pady=(5, 4), sticky="ew")
+        sym_hdr.grid_columnconfigure(0, weight=1)
+        sym_hdr.grid_columnconfigure(1, weight=1)
+
+        self.btn_sym_easyeda = ctk.CTkButton(
+            sym_hdr,
+            text="EasyEDA",
+            height=22,
+            corner_radius=2,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            fg_color=ALTIUM_BLUE,
+            hover_color=ALTIUM_BLUE_HOVER,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
+            command=lambda: self._set_symbol_source("easyeda"),
+        )
+        self.btn_sym_easyeda.grid(row=0, column=0, padx=(0, 3), sticky="ew")
+
+        self.btn_sym_celestial = ctk.CTkButton(
+            sym_hdr,
+            text="Celestial",
+            height=22,
+            corner_radius=2,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            fg_color=BG_BTN,
+            hover_color=BG_BTN_HOVER,
+            text_color=TEXT_SECONDARY,
+            font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
+            command=lambda: self._set_symbol_source("celestial"),
+        )
+        self.btn_sym_celestial.grid(row=0, column=1, padx=(0, 3), sticky="ew")
+
+        self.btn_sym_compare = ctk.CTkButton(
+            sym_hdr,
+            text="⤢",
+            width=24,
+            height=22,
+            corner_radius=2,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            fg_color=BG_BTN,
+            hover_color=BG_BTN_HOVER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_UI, size=11),
+            state="disabled",
+            command=self._open_symbol_compare_dialog,
+        )
+        self.btn_sym_compare.grid(row=0, column=2)
+
+        self.sym_preview_box = ctk.CTkFrame(
+            sym_card,
+            width=224,
+            height=116,
+            corner_radius=2,
+            fg_color="#FAF9F0",
+            border_width=1,
+            border_color=BORDER_INPUT,
+        )
+        self.sym_preview_box.grid(row=1, column=0, padx=5, pady=(0, 4))
+        self.sym_preview_box.grid_propagate(False)
+
+        self.sym_preview_label = ctk.CTkLabel(
+            self.sym_preview_box,
+            text="Symbol Preview",
+            text_color="#808078",
+            font=ctk.CTkFont(family=FONT_UI, size=10),
+            cursor="hand2",
+        )
+        self.sym_preview_label.place(relx=0.5, rely=0.5, anchor="center")
+        self.sym_preview_label.bind("<Button-1>", lambda _e: self._open_symbol_compare_dialog())
+
+        self.celestial_tpl_var = ctk.StringVar(value=CELESTIAL_TEMPLATES[0].label)
+        self.celestial_menu = ctk.CTkOptionMenu(
+            sym_card,
+            variable=self.celestial_tpl_var,
+            values=[t.label for t in CELESTIAL_TEMPLATES],
+            height=22,
+            corner_radius=2,
+            fg_color=BG_INPUT,
+            button_color=BG_BTN,
+            button_hover_color=BG_BTN_HOVER,
+            dropdown_fg_color=BG_PANEL,
+            dropdown_hover_color=ALTIUM_BLUE,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_UI, size=10),
+            command=self._on_celestial_template_selected,
+        )
+        self.celestial_menu.grid(row=2, column=0, padx=5, pady=(0, 3), sticky="ew")
+
+        self.lbl_pin_safety = ctk.CTkLabel(
+            sym_card,
+            text="EasyEDA symbol",
+            anchor="w",
+            font=ctk.CTkFont(family=FONT_UI, size=9),
+            text_color=TEXT_MUTED,
+        )
+        self.lbl_pin_safety.grid(row=3, column=0, padx=6, pady=(0, 4), sticky="ew")
 
         # 3. Export Section
         exp_outer, exp_body = self._make_section(parent, "Export")
@@ -932,7 +1070,7 @@ class LcscToIntLibApp(ctk.CTk):
 
         opt_row = ctk.CTkFrame(exp_body, fg_color="transparent")
         opt_row.grid(row=1, column=0, padx=8, pady=(0, 7), sticky="ew")
-        opt_row.grid_columnconfigure(2, weight=1)
+        opt_row.grid_columnconfigure(3, weight=1)
 
         self.altium_style_var = ctk.BooleanVar(
             value=bool(self.cfg.get("altium_native_style", True))
@@ -951,7 +1089,26 @@ class LcscToIntLibApp(ctk.CTk):
             border_color=BORDER_INPUT,
             font=ctk.CTkFont(family=FONT_UI, size=11),
             text_color=TEXT_PRIMARY,
-        ).grid(row=0, column=0, padx=(0, 16), sticky="w")
+        ).grid(row=0, column=0, padx=(0, 14), sticky="w")
+
+        self.auto_celestial_var = ctk.BooleanVar(
+            value=bool(self.cfg.get("auto_celestial", True))
+        )
+        ctk.CTkCheckBox(
+            opt_row,
+            text="Auto Celestial",
+            variable=self.auto_celestial_var,
+            command=self._on_toggle_auto_celestial,
+            checkbox_width=16,
+            checkbox_height=16,
+            corner_radius=2,
+            border_width=1,
+            fg_color=ALTIUM_BLUE,
+            hover_color=ALTIUM_BLUE_HOVER,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(family=FONT_UI, size=11),
+            text_color=TEXT_PRIMARY,
+        ).grid(row=0, column=1, padx=(0, 14), sticky="w")
 
         self.save_sources_var = ctk.BooleanVar(
             value=bool(self.cfg.get("save_sources", False))
@@ -970,10 +1127,10 @@ class LcscToIntLibApp(ctk.CTk):
             border_color=BORDER_INPUT,
             font=ctk.CTkFont(family=FONT_UI, size=11),
             text_color=TEXT_SECONDARY,
-        ).grid(row=0, column=1, sticky="w")
+        ).grid(row=0, column=2, sticky="w")
 
         rot_box = ctk.CTkFrame(opt_row, fg_color="transparent")
-        rot_box.grid(row=0, column=2, sticky="e")
+        rot_box.grid(row=0, column=3, sticky="e")
 
         ctk.CTkLabel(
             rot_box,
@@ -1682,6 +1839,407 @@ class LcscToIntLibApp(ctk.CTk):
     def _on_toggle_altium_style(self) -> None:
         self.cfg["altium_native_style"] = bool(self.altium_style_var.get())
         _save_config(self.cfg)
+        if self.current_bundle is not None:
+            try:
+                self.current_easyeda_sym, self.current_parsed_sym = build_preview_symbol(
+                    self.current_bundle,
+                    altium_native_style=bool(self.altium_style_var.get()),
+                )
+                if self._symbol_source == "easyeda":
+                    self._render_symbol_preview_card()
+            except Exception:
+                pass
+
+    def _on_toggle_auto_celestial(self) -> None:
+        self.cfg["auto_celestial"] = bool(self.auto_celestial_var.get())
+        _save_config(self.cfg)
+        if self.current_bundle is not None:
+            self._auto_select_symbol_for_current_part()
+
+    # ------------------------------------------------------------------
+    # Schematic Symbol Source Selection & Live Preview (EasyEDA vs Celestial)
+    # ------------------------------------------------------------------
+    def _refresh_symbol_buttons(self) -> None:
+        is_cel = self._symbol_source == "celestial"
+        self.btn_sym_easyeda.configure(
+            fg_color=BG_BTN if is_cel else ALTIUM_BLUE,
+            hover_color=BG_BTN_HOVER if is_cel else ALTIUM_BLUE_HOVER,
+            text_color=TEXT_SECONDARY if is_cel else "#FFFFFF",
+        )
+        self.btn_sym_celestial.configure(
+            fg_color=ALTIUM_BLUE if is_cel else BG_BTN,
+            hover_color=ALTIUM_BLUE_HOVER if is_cel else BG_BTN_HOVER,
+            text_color="#FFFFFF" if is_cel else TEXT_SECONDARY,
+        )
+
+    def _set_symbol_source(self, source: str) -> None:
+        self._symbol_source = source
+        self._refresh_symbol_buttons()
+        if self.current_bundle is None:
+            self.lbl_pin_safety.configure(
+                text="Celestial symbol" if source == "celestial" else "EasyEDA symbol",
+                text_color=TEXT_MUTED,
+            )
+            return
+        if source == "celestial":
+            tpl = TEMPLATES_BY_LABEL.get(self.celestial_tpl_var.get()) or CELESTIAL_TEMPLATES[0]
+            self._activate_celestial_template(tpl)
+        else:
+            self._render_symbol_preview_card()
+
+    def _on_celestial_template_selected(self, label: str) -> None:
+        tpl = TEMPLATES_BY_LABEL.get(label)
+        if tpl is None:
+            return
+        self._symbol_source = "celestial"
+        self._refresh_symbol_buttons()
+        if self.current_bundle is None:
+            self._selected_celestial_tpl = tpl
+            self.lbl_pin_safety.configure(text=f"Celestial: {tpl.label}", text_color=TEXT_SECONDARY)
+            return
+        self._activate_celestial_template(tpl)
+
+    def _auto_select_symbol_for_current_part(self) -> None:
+        if self.current_bundle is None or self.current_parsed_sym is None:
+            return
+        tpl, mapping = suggest_celestial_template(
+            self.current_bundle.meta,
+            self.current_parsed_sym,
+            self.current_parsed_fp,
+        )
+        if tpl is not None and mapping is not None and self.auto_celestial_var.get():
+            self.celestial_tpl_var.set(tpl.label)
+            self._symbol_source = "celestial"
+            self._refresh_symbol_buttons()
+            self._activate_celestial_template(tpl, precomputed_map=mapping)
+        else:
+            if tpl is not None:
+                self.celestial_tpl_var.set(tpl.label)
+                self._selected_celestial_tpl = tpl
+                self._current_pin_map = mapping
+            else:
+                self._selected_celestial_tpl = TEMPLATES_BY_LABEL.get(self.celestial_tpl_var.get())
+                self._current_pin_map = (
+                    resolve_pin_mapping(
+                        self._selected_celestial_tpl,
+                        self.current_parsed_sym,
+                        self.current_parsed_fp,
+                    )
+                    if self._selected_celestial_tpl is not None
+                    else None
+                )
+            self._symbol_source = "easyeda"
+            self._refresh_symbol_buttons()
+            self._render_symbol_preview_card()
+
+    def _activate_celestial_template(
+        self,
+        tpl: CelestialTemplate,
+        precomputed_map: PinMappingResult | None = None,
+    ) -> None:
+        self._selected_celestial_tpl = tpl
+        if self.current_parsed_sym is not None:
+            self._current_pin_map = precomputed_map or resolve_pin_mapping(
+                tpl, self.current_parsed_sym, self.current_parsed_fp
+            )
+        else:
+            self._current_pin_map = None
+
+        self._update_pin_safety_badge()
+
+        # Fast path: if already cached locally on disk, load instantly (<3 ms) with zero flicker
+        self._sym_fetch_seq += 1
+        seq = self._sym_fetch_seq
+        cache_file = get_celestial_cache_path(tpl)
+        if cache_file.exists() and cache_file.stat().st_size > 256:
+            try:
+                sym = load_celestial_symbol(tpl)
+                self._on_celestial_symbol_loaded(seq, tpl, sym)
+                return
+            except Exception:
+                pass
+
+        # Otherwise fetch from official Celestial GitHub off the UI thread
+        self.sym_preview_label.configure(image=None, text=f"Loading {tpl.label}...")
+
+        def worker() -> None:
+            try:
+                sym = load_celestial_symbol(tpl)
+                self.after(0, lambda s=sym: self._on_celestial_symbol_loaded(seq, tpl, s))
+            except Exception as exc:
+                err_msg = str(exc)
+                self.after(0, lambda m=err_msg: self._on_celestial_symbol_error(seq, m))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_celestial_symbol_loaded(self, seq: int, tpl: CelestialTemplate, sym) -> None:
+        if seq != self._sym_fetch_seq:
+            return
+        self.current_celestial_sym = sym
+        if self._symbol_source == "celestial":
+            self._render_symbol_preview_card()
+
+    def _on_celestial_symbol_error(self, seq: int, msg: str) -> None:
+        if seq != self._sym_fetch_seq:
+            return
+        self.current_celestial_sym = None
+        self.sym_preview_label.configure(image=None, text="Load failed")
+        self.lbl_pin_safety.configure(text=f"Fetch error: {msg[:38]}", text_color=STATUS_ERR)
+
+    def _update_pin_safety_badge(self) -> None:
+        if self._symbol_source == "easyeda":
+            n_pins = len(self.current_parsed_sym.pins) if self.current_parsed_sym else 0
+            style_lbl = "Native Style" if self.altium_style_var.get() else "Raw EasyEDA"
+            self.lbl_pin_safety.configure(
+                text=f"EasyEDA ({n_pins}P · {style_lbl})",
+                text_color=TEXT_SECONDARY,
+            )
+            return
+
+        pm = self._current_pin_map
+        if pm is None:
+            self.lbl_pin_safety.configure(text="Celestial symbol", text_color=TEXT_MUTED)
+            return
+        col = STATUS_OK if pm.severity == "ok" else (STATUS_WARN if pm.severity == "warn" else STATUS_ERR)
+        self.lbl_pin_safety.configure(text=pm.summary, text_color=col)
+
+    def _render_symbol_preview_card(self) -> None:
+        self._update_pin_safety_badge()
+        if self._symbol_source == "celestial":
+            sym = self.current_celestial_sym
+            tpl = self._selected_celestial_tpl
+            if sym is None or tpl is None:
+                self.sym_preview_label.configure(image=None, text="Select symbol")
+                return
+            pm = self._current_pin_map.pin_map if (self._current_pin_map and self._current_pin_map.ok) else None
+            badge_col = (
+                (0, 122, 204)
+                if (self._current_pin_map and self._current_pin_map.severity == "ok")
+                else ((185, 120, 20) if (self._current_pin_map and self._current_pin_map.severity == "warn") else (190, 55, 55))
+            )
+            img = render_symbol_preview(
+                sym,
+                220,
+                112,
+                pin_map=pm,
+                badge_text=f"Celestial: {tpl.label}",
+                badge_color=badge_col,
+            )
+        else:
+            sym = self.current_easyeda_sym
+            if sym is None:
+                self.sym_preview_label.configure(image=None, text="No Symbol")
+                return
+            img = render_symbol_preview(
+                sym,
+                220,
+                112,
+                badge_text="EasyEDA",
+                badge_color=(72, 72, 78),
+            )
+
+        self._sym_preview_ctk = ctk.CTkImage(light_image=img, dark_image=img, size=img.size)
+        self.sym_preview_label.configure(image=self._sym_preview_ctk, text="")
+
+    def _open_symbol_compare_dialog(self) -> None:
+        """Open side-by-side EasyEDA vs Celestial schematic symbol comparison dialog."""
+        if self.current_bundle is None or self.current_easyeda_sym is None:
+            return
+
+        dlg = ctk.CTkToplevel(self)
+        dlg.title(f"Compare Schematic Symbol — {self.current_bundle.meta.title}")
+        dlg.geometry("760x390")
+        dlg.minsize(700, 360)
+        dlg.configure(fg_color=BG_WINDOW)
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.grid_columnconfigure(0, weight=1)
+        dlg.grid_columnconfigure(1, weight=1)
+        dlg.grid_rowconfigure(0, weight=1)
+
+        # Left card: EasyEDA
+        left_card = ctk.CTkFrame(dlg, fg_color=BG_PANEL, corner_radius=2, border_width=1, border_color=BORDER_PANEL)
+        left_card.grid(row=0, column=0, padx=(10, 5), pady=10, sticky="nsew")
+        left_card.grid_columnconfigure(0, weight=1)
+        left_card.grid_rowconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            left_card,
+            text="EASYEDA SYMBOL",
+            font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
+            text_color=TEXT_SECONDARY,
+            fg_color=BG_HEADER,
+            anchor="w",
+            padx=10,
+            height=24,
+        ).grid(row=0, column=0, sticky="ew", padx=1, pady=(1, 0))
+
+        easy_img = render_symbol_preview(
+            self.current_easyeda_sym,
+            344,
+            246,
+            badge_text="EasyEDA (Native Style)" if self.altium_style_var.get() else "EasyEDA (Raw)",
+            badge_color=(72, 72, 78),
+        )
+        easy_ctk = ctk.CTkImage(light_image=easy_img, dark_image=easy_img, size=easy_img.size)
+        easy_lbl = ctk.CTkLabel(left_card, image=easy_ctk, text="")
+        easy_lbl.grid(row=1, column=0, padx=10, pady=8)
+        dlg._easy_ctk = easy_ctk  # keep reference alive
+
+        n_pins = len(self.current_parsed_sym.pins) if self.current_parsed_sym else 0
+        ctk.CTkLabel(
+            left_card,
+            text=f"Original LCSC pinout ({n_pins} pins)",
+            font=ctk.CTkFont(family=FONT_UI, size=10),
+            text_color=TEXT_SECONDARY,
+        ).grid(row=2, column=0, padx=10, pady=(0, 6))
+
+        def pick_easyeda() -> None:
+            self._set_symbol_source("easyeda")
+            dlg.destroy()
+
+        ctk.CTkButton(
+            left_card,
+            text="Use EasyEDA Symbol",
+            height=30,
+            corner_radius=2,
+            fg_color=ALTIUM_BLUE if self._symbol_source == "easyeda" else BG_BTN,
+            hover_color=ALTIUM_BLUE_HOVER,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family=FONT_UI, size=11, weight="bold"),
+            command=pick_easyeda,
+        ).grid(row=3, column=0, padx=10, pady=(0, 10), sticky="ew")
+
+        # Right card: Celestial Altium Library
+        right_card = ctk.CTkFrame(dlg, fg_color=BG_PANEL, corner_radius=2, border_width=1, border_color=BORDER_PANEL)
+        right_card.grid(row=0, column=1, padx=(5, 10), pady=10, sticky="nsew")
+        right_card.grid_columnconfigure(0, weight=1)
+        right_card.grid_rowconfigure(1, weight=1)
+
+        rhdr = ctk.CTkFrame(right_card, fg_color=BG_HEADER, corner_radius=0, height=24)
+        rhdr.grid(row=0, column=0, sticky="ew", padx=1, pady=(1, 0))
+        rhdr.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(
+            rhdr,
+            text="CELESTIAL ALTIUM LIBRARY",
+            font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
+            text_color=TEXT_SECONDARY,
+            padx=10,
+        ).grid(row=0, column=0, sticky="w")
+
+        dlg_tpl_var = ctk.StringVar(value=self.celestial_tpl_var.get())
+        cel_lbl = ctk.CTkLabel(right_card, text="Loading...", text_color=TEXT_MUTED)
+        cel_lbl.grid(row=1, column=0, padx=10, pady=8)
+
+        cel_status_lbl = ctk.CTkLabel(
+            right_card,
+            text="",
+            font=ctk.CTkFont(family=FONT_UI, size=10),
+            text_color=TEXT_SECONDARY,
+        )
+        cel_status_lbl.grid(row=2, column=0, padx=10, pady=(0, 6))
+
+        btn_use_cel = ctk.CTkButton(
+            right_card,
+            text="Use Celestial Symbol",
+            height=30,
+            corner_radius=2,
+            fg_color=ALTIUM_BLUE,
+            hover_color=ALTIUM_BLUE_HOVER,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family=FONT_UI, size=11, weight="bold"),
+        )
+        btn_use_cel.grid(row=3, column=0, padx=10, pady=(0, 10), sticky="ew")
+
+        dlg_state: dict = {"tpl": None, "pm": None, "sym": None}
+
+        def refresh_right(label_name: str) -> None:
+            tpl = TEMPLATES_BY_LABEL.get(label_name) or CELESTIAL_TEMPLATES[0]
+            pm = (
+                resolve_pin_mapping(tpl, self.current_parsed_sym, self.current_parsed_fp)
+                if self.current_parsed_sym is not None
+                else None
+            )
+            dlg_state["tpl"] = tpl
+            dlg_state["pm"] = pm
+            if pm:
+                col = STATUS_OK if pm.severity == "ok" else (STATUS_WARN if pm.severity == "warn" else STATUS_ERR)
+                cel_status_lbl.configure(text=pm.summary, text_color=col)
+                btn_use_cel.configure(
+                    state="normal" if pm.ok else "disabled",
+                    fg_color=ALTIUM_BLUE if pm.ok else BG_BTN_DISABLED,
+                    text_color="#FFFFFF" if pm.ok else TEXT_MUTED,
+                )
+            def render_and_apply(sym_obj) -> None:
+                im = render_symbol_preview(
+                    sym_obj,
+                    344,
+                    246,
+                    pin_map=(pm.pin_map if (pm and pm.ok) else None),
+                    badge_text=f"Celestial: {tpl.label}",
+                    badge_color=(0, 122, 204) if (pm and pm.ok) else (190, 55, 55),
+                )
+                if not dlg.winfo_exists():
+                    return
+                dlg_state["sym"] = sym_obj
+                cimg = ctk.CTkImage(light_image=im, dark_image=im, size=im.size)
+                dlg._cel_ctk = cimg
+                cel_lbl.configure(image=cimg, text="")
+
+            # Fast path if already cached locally
+            cpath = get_celestial_cache_path(tpl)
+            if cpath.exists() and cpath.stat().st_size > 256:
+                try:
+                    render_and_apply(load_celestial_symbol(tpl))
+                    return
+                except Exception:
+                    pass
+
+            cel_lbl.configure(image=None, text=f"Loading {tpl.label}...")
+
+            def w() -> None:
+                try:
+                    s = load_celestial_symbol(tpl)
+                    self.after(0, lambda sym_obj=s: render_and_apply(sym_obj))
+                except Exception as exc:
+                    err_msg = str(exc)
+                    self.after(0, lambda m=err_msg: cel_lbl.configure(image=None, text=f"Error: {m}") if dlg.winfo_exists() else None)
+
+            threading.Thread(target=w, daemon=True).start()
+
+        def pick_celestial() -> None:
+            tpl = dlg_state["tpl"]
+            if tpl is not None:
+                self.celestial_tpl_var.set(tpl.label)
+                self._selected_celestial_tpl = tpl
+                self._current_pin_map = dlg_state["pm"]
+                if dlg_state["sym"] is not None:
+                    self.current_celestial_sym = dlg_state["sym"]
+                self._symbol_source = "celestial"
+                self._refresh_symbol_buttons()
+                self._render_symbol_preview_card()
+            dlg.destroy()
+
+        btn_use_cel.configure(command=pick_celestial)
+
+        ctk.CTkOptionMenu(
+            rhdr,
+            variable=dlg_tpl_var,
+            values=[t.label for t in CELESTIAL_TEMPLATES],
+            width=152,
+            height=20,
+            corner_radius=2,
+            fg_color=BG_INPUT,
+            button_color=BG_BTN,
+            button_hover_color=BG_BTN_HOVER,
+            dropdown_fg_color=BG_PANEL,
+            dropdown_hover_color=ALTIUM_BLUE,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_UI, size=10),
+            command=refresh_right,
+        ).grid(row=0, column=1, padx=4, pady=2, sticky="e")
+
+        refresh_right(dlg_tpl_var.get())
 
     # ------------------------------------------------------------------
     # Search & Fetch
@@ -1813,7 +2371,7 @@ class LcscToIntLibApp(ctk.CTk):
         if bundle.thumb_bytes:
             try:
                 img = Image.open(io.BytesIO(bundle.thumb_bytes)).convert("RGBA")
-                img.thumbnail((142, 142))
+                img.thumbnail((134, 134))
                 self.current_thumb_ctk = ctk.CTkImage(
                     light_image=img, dark_image=img, size=img.size
                 )
@@ -1822,6 +2380,25 @@ class LcscToIntLibApp(ctk.CTk):
                 self.thumb_label.configure(image=None, text="No Preview")
         else:
             self.thumb_label.configure(image=None, text="No Preview")
+
+        # Build live schematic symbol preview & run pin-safe Celestial auto-detect
+        try:
+            self.current_easyeda_sym, self.current_parsed_sym = build_preview_symbol(
+                bundle,
+                altium_native_style=bool(self.altium_style_var.get()),
+            )
+            self.current_parsed_fp = parse_easyeda_footprint(
+                bundle.raw_result, fallback_name=f"{meta.lcsc_id}_FP"
+            )
+            self.current_celestial_sym = None
+            self.btn_sym_compare.configure(state="normal")
+            self._auto_select_symbol_for_current_part()
+        except Exception:
+            self.current_easyeda_sym = None
+            self.current_parsed_sym = None
+            self.current_parsed_fp = None
+            self.btn_sym_compare.configure(state="disabled")
+            self.sym_preview_label.configure(image=None, text="No Symbol")
 
         # Clean 3D STEP status (without "(No PCB)")
         if bundle.step_bytes:
@@ -1859,6 +2436,19 @@ class LcscToIntLibApp(ctk.CTk):
         rot_str = self.rot_z_var.get().replace("°", "").strip()
         extra_rot_z = float(rot_str or 0.0)
 
+        cel_tpl: CelestialTemplate | None = None
+        cel_map: PinMappingResult | None = None
+        if self._symbol_source == "celestial":
+            cel_tpl = self._selected_celestial_tpl or TEMPLATES_BY_LABEL.get(self.celestial_tpl_var.get())
+            if cel_tpl is not None and self.current_parsed_sym is not None:
+                cel_map = self._current_pin_map or resolve_pin_mapping(
+                    cel_tpl, self.current_parsed_sym, self.current_parsed_fp
+                )
+            if cel_tpl is None or cel_map is None or not cel_map.ok:
+                reason = cel_map.summary if cel_map else "Invalid Celestial symbol selection"
+                self._set_status(f"Blocked: {reason} — switch to EasyEDA or a matching symbol", STATUS_ERR)
+                return
+
         self._set_busy(True, f"Building {bundle.meta.title}.IntLib...")
 
         def worker() -> None:
@@ -1869,6 +2459,8 @@ class LcscToIntLibApp(ctk.CTk):
                     save_sources=save_sources,
                     altium_native_style=altium_style,
                     extra_rot_z_deg=extra_rot_z,
+                    celestial_template=cel_tpl,
+                    celestial_pin_map=cel_map,
                 )
                 self.after(0, lambda: self._on_build_done(res))
             except Exception as exc:
@@ -1909,9 +2501,10 @@ class LcscToIntLibApp(ctk.CTk):
             anchor="w",
         ).grid(row=0, column=0, padx=(8, 4), pady=4)
 
+        sym_tag = f" • {res.symbol_source}" if res.symbol_source.startswith("Celestial") else ""
         name_lbl = ctk.CTkLabel(
             row,
-            text=f"{res.intlib_path.name}   ({res.pin_count}P / {res.pad_count}Pad, {size_kb:.0f} KB)",
+            text=f"{res.intlib_path.name}   ({res.pin_count}P / {res.pad_count}Pad, {size_kb:.0f} KB{sym_tag})",
             font=ctk.CTkFont(family=FONT_UI, size=11),
             text_color=TEXT_PRIMARY,
             anchor="w",
