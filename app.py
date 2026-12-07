@@ -76,12 +76,31 @@ DEFAULT_OUTPUT_DIR = APP_DIR / "output"
 ICON_ICO_PATH = APP_DIR / "assets" / "app_icon_v3.ico"
 ICON_PNG_PATH = APP_DIR / "assets" / "app_icon_v3.png"
 
-# Detach Windows taskbar identity from pythonw.exe so our custom icon appears on the taskbar
+# Detach Windows taskbar identity from pythonw.exe so our custom icon appears on the taskbar,
+# and suppress flashing Command Prompt windows from background helpers (e.g. wn-geometer STEP worker).
 if sys.platform == "win32":
     try:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LCSC.Altium.PartImporter.3")
     except Exception:
         pass
+
+    _orig_popen = subprocess.Popen
+
+    class _NoWindowPopen(_orig_popen):
+        def __init__(self, *args, **kwargs):
+            cmd0 = ""
+            if args:
+                first = args[0]
+                cmd0 = (
+                    first[0] if isinstance(first, (list, tuple)) and first else str(first)
+                ).lower()
+            if "explorer" not in cmd0:
+                kwargs["creationflags"] = (
+                    kwargs.get("creationflags", 0) | subprocess.CREATE_NO_WINDOW
+                )
+            super().__init__(*args, **kwargs)
+
+    subprocess.Popen = _NoWindowPopen  # type: ignore[misc]
 
 # Altium Designer 26 "Altium Dark Gray" UI Theme Palette (pixel-matched neutral charcoal)
 BG_TITLEBAR = "#474747"
@@ -785,34 +804,11 @@ class LcscToIntLibApp(ctk.CTk):
     # ==================================================================
     def _build_search_page(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
-        parent.grid_rowconfigure(0, weight=1)
+        parent.grid_rowconfigure(0, weight=0)
+        parent.grid_rowconfigure(1, weight=1)
 
-        # Vertical resizable splitter (Search/Properties/Export  ↕  Recent Exports & 3D Preview)
-        self.search_vpaned = tk.PanedWindow(
-            parent,
-            orient="vertical",
-            bg=BG_WINDOW,
-            sashwidth=6,
-            sashrelief="flat",
-            sashpad=0,
-            bd=0,
-            opaqueresize=True,
-        )
-        self.search_vpaned.grid(row=0, column=0, sticky="nsew")
-
-        top_pane = ctk.CTkFrame(self.search_vpaned, fg_color=BG_WINDOW, corner_radius=0)
-        top_pane.grid_columnconfigure(0, weight=1)
-        top_pane.grid_rowconfigure(1, weight=1)
-
-        bottom_pane = ctk.CTkFrame(self.search_vpaned, fg_color=BG_WINDOW, corner_radius=0)
-        bottom_pane.grid_columnconfigure(0, weight=1)
-        bottom_pane.grid_rowconfigure(0, weight=1)
-
-        self.search_vpaned.add(top_pane, minsize=355, stretch="never")
-        self.search_vpaned.add(bottom_pane, minsize=120, stretch="always")
-
-        # 1. Search Bar Section
-        search_outer, search_body = self._make_section(top_pane, "Search")
+        # 1. Search Bar Section (pinned cleanly at top — never clipped by vertical splitter)
+        search_outer, search_body = self._make_section(parent, "Search")
         search_outer.grid(row=0, column=0, padx=8, pady=(8, 4), sticky="ew")
         search_body.grid_columnconfigure(0, weight=1)
 
@@ -825,7 +821,7 @@ class LcscToIntLibApp(ctk.CTk):
             search_row,
             textvariable=self.search_var,
             placeholder_text="LCSC Part # (e.g. C465406), URL, or MPN...",
-            height=29,
+            height=28,
             corner_radius=2,
             border_width=1,
             fg_color=BG_INPUT,
@@ -841,7 +837,7 @@ class LcscToIntLibApp(ctk.CTk):
             search_row,
             text="Paste",
             width=64,
-            height=29,
+            height=28,
             corner_radius=2,
             border_width=1,
             border_color=BORDER_INPUT,
@@ -857,7 +853,7 @@ class LcscToIntLibApp(ctk.CTk):
             search_row,
             text="Search",
             width=78,
-            height=29,
+            height=28,
             corner_radius=2,
             fg_color=ALTIUM_BLUE,
             hover_color=ALTIUM_BLUE_HOVER,
@@ -871,7 +867,7 @@ class LcscToIntLibApp(ctk.CTk):
             search_row,
             text="↻",
             width=30,
-            height=29,
+            height=28,
             corner_radius=2,
             border_width=1,
             border_color=BORDER_INPUT,
@@ -893,9 +889,34 @@ class LcscToIntLibApp(ctk.CTk):
         )
         self.hits_frame.grid_columnconfigure(0, weight=1)
 
+        # Vertical resizable splitter (Component Properties + Export  ↕  Recent Exports & 3D Preview)
+        self.search_vpaned = tk.PanedWindow(
+            parent,
+            orient="vertical",
+            bg=BG_WINDOW,
+            sashwidth=6,
+            sashrelief="flat",
+            sashpad=0,
+            bd=0,
+            opaqueresize=True,
+        )
+        self.search_vpaned.grid(row=1, column=0, sticky="nsew")
+
+        top_pane = ctk.CTkFrame(self.search_vpaned, fg_color=BG_WINDOW, corner_radius=0)
+        top_pane.grid_columnconfigure(0, weight=1)
+        top_pane.grid_rowconfigure(0, weight=1)
+        top_pane.grid_rowconfigure(1, weight=0)
+
+        bottom_pane = ctk.CTkFrame(self.search_vpaned, fg_color=BG_WINDOW, corner_radius=0)
+        bottom_pane.grid_columnconfigure(0, weight=1)
+        bottom_pane.grid_rowconfigure(0, weight=1)
+
+        self.search_vpaned.add(top_pane, minsize=345, stretch="never")
+        self.search_vpaned.add(bottom_pane, minsize=120, stretch="always")
+
         # 2. Component Properties Section
         comp_outer, comp_body = self._make_section(top_pane, "Component Properties")
-        comp_outer.grid(row=1, column=0, padx=8, pady=4, sticky="nsew")
+        comp_outer.grid(row=0, column=0, padx=8, pady=(2, 4), sticky="nsew")
         comp_outer.grid_rowconfigure(1, weight=1)
         comp_body.grid_rowconfigure(0, weight=1)
         comp_body.grid_columnconfigure(1, weight=1)
@@ -1177,7 +1198,7 @@ class LcscToIntLibApp(ctk.CTk):
 
         # 3. Export Section
         exp_outer, exp_body = self._make_section(top_pane, "Export")
-        exp_outer.grid(row=2, column=0, padx=8, pady=(4, 4), sticky="ew")
+        exp_outer.grid(row=1, column=0, padx=8, pady=(2, 4), sticky="ew")
         exp_body.grid_columnconfigure(0, weight=1)
 
         dir_row = ctk.CTkFrame(exp_body, fg_color="transparent")
