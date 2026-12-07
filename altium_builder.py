@@ -149,23 +149,38 @@ def suggested_intlib_filename(title: str, fallback_lcsc: str) -> str:
 # ---------------------------------------------------------------------------
 # Smart Component Value Formatter ("<Number> <Unit>", e.g. "100 Ohms", "12 uH", "100 nF")
 # ---------------------------------------------------------------------------
-_NON_PASSIVE_HINTS = (
-    "mosfet", "transistor", "bjt", "igbt", "diode", "rectifier", "tvs", "esd", "led",
-    "regulator", "ldo", "buck", "boost", "converter", "ac/dc", "dc-dc", "dc/dc", "power module",
-    "opamp", "op-amp", "amplifier", "comparator", "mcu", "microcontroller", "fpga", "ic ",
-    "driver", "controller", "sensor", "isolator", "optocoupler", "optoisolator",
-    "connector", "header", "socket", "jack", "usb", "terminal", "switch", "button", "relay",
+# Word-boundary regex so "led" does NOT match "Leaded" and "switch" does NOT match "Switching"!
+_NON_PASSIVE_RE = re.compile(
+    r"\b(?:"
+    r"mosfet|transistor|bjt|igbt|diode|rectifier|tvs|esd|led|"
+    r"regulator|ldo|buck|boost|converter|ac/dc|dc-dc|dc/dc|power\s+module|"
+    r"opamp|op-amp|amplifier|comparator|mcu|microcontroller|fpga|ic|"
+    r"driver|controller|sensor|isolator|optocoupler|optoisolator|transformer|"
+    r"connector|header|socket|jack|usb|terminal|switch|button|relay|holder|bracket|clip"
+    r")\b",
+    re.IGNORECASE,
 )
 
 _CAP_VAL_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(p|n|u|µ|μ|m)?F\b", re.IGNORECASE)
 _IND_VAL_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(p|n|u|µ|μ|m)?H\b")
 _RES_OHM_RE = re.compile(
-    r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(m|k|K|M|G)?\s*(?:Ω|Ohm(?:s)?)\b",
+    r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(m|k|K|M|G)?\s*(?:Ω|Ω|Ohm(?:s)?)\b",
     re.IGNORECASE,
 )
-_RES_SHORT_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(k|M|R)\b")
+_RES_SHORT_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(k|K|M|R)\b")
+# Matches bare resistance numbers left behind when 'Ω' (non-CP1252) was stripped from old IntLibs:
+# e.g. "125mW 200 150V Thick Film", "100 125mW 150V Thin Film", "125mW 5.1 150V", "125mW 0 150V"
+_RES_BARE_AFTER_PWR_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:mW|W)\s+(\d+(?:\.\d+)?)(?=\s+(?:\d+(?:\.\d+)?\s*V\b|±|Thick|Thin|Chip|Metal|Carbon|Film|Resistor))",
+    re.IGNORECASE,
+)
+_RES_BARE_LEAD_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)(?=\s+(?:\d+(?:\.\d+)?\s*(?:mW|W|V)\b|±|Thick|Thin|Chip|Metal|Carbon|Film|Resistor))",
+    re.IGNORECASE,
+)
 _FUSE_CUR_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(m)?A\b")
 _XTAL_FREQ_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(k|M|G)?Hz\b", re.IGNORECASE)
+_PLACEHOLDER_VALUES = frozenset({"", "*", "?", "-", "--", "n/a", "none", "null"})
 
 
 def _norm_num(num_str: str) -> str:
@@ -210,16 +225,21 @@ def extract_component_value(
 
     Examples:
         '100nF ±10% 310V Safety Capacitor' -> '100 nF'
-        '10uF 25V X5R MLCC'                -> '10 uF'
-        '100Ω ±1% 0603 Chip Resistor'      -> '100 Ohms'
-        '4.7kΩ ±1% 0603 Chip Resistor'     -> '4.7 kOhms'
+        '1000uF 25V Aluminum Electrolytic' -> '1000 uF'
+        '125mW 200 150V Thick Film Res'    -> '200 Ohms'
+        '125mW 5.1 150V Thin Film Res'     -> '5.1 Ohms'
         '12uH 2.5A Power Inductor'         -> '12 uH'
         '2A Ceramic Tube Fuse'             -> '2 A'
         'HI-LINK HLK-20M05'                -> 'HLK-20M05'
         'AOS AO3400A'                      -> 'AO3400A'
     """
+    raw_fb = fallback if str(fallback or "").strip().casefold() not in _PLACEHOLDER_VALUES else ""
     clean_mpn = _strip_manufacturer_prefix(mpn, manufacturer) if mpn else ""
-    fb = clean_mpn or _strip_manufacturer_prefix(fallback or title, manufacturer) or _sanitize_cp1252(fallback or title)
+    fb = (
+        clean_mpn
+        or _strip_manufacturer_prefix(raw_fb or title, manufacturer)
+        or _sanitize_cp1252(raw_fb or title)
+    )
     desc = str(description or "")
     cat = str(category or "")
     pfx = (prefix or "").strip().upper().rstrip("?")
@@ -227,15 +247,15 @@ def extract_component_value(
 
     # Never overwrite active ICs, MOSFETs, diodes, power modules, or connectors
     is_explicit_passive_pfx = pfx in ("R", "RT", "RV", "RN", "C", "L", "FB", "F", "Y", "X")
-    if not is_explicit_passive_pfx and any(h in blob for h in _NON_PASSIVE_HINTS):
+    if not is_explicit_passive_pfx and _NON_PASSIVE_RE.search(blob):
         return fb
 
-    # 1. Capacitor (e.g. "100 nF", "10 uF", "22 pF")
+    # 1. Capacitor (e.g. "100 nF", "1000 uF", "22 pF")
     is_cap = (
         pfx == "C"
         or any(w in blob for w in ("capacitor", "mlcc", "tantalum", "electrolytic", "supercapacitor", "safety cap"))
     )
-    if is_cap and not any(w in blob for w in ("mosfet", "transistor", "diode", "tvs", "esd", "crystal")):
+    if is_cap and not re.search(r"\b(?:mosfet|transistor|diode|tvs|esd|crystal)\b", blob):
         m = _CAP_VAL_RE.search(desc) or _CAP_VAL_RE.search(title)
         if m:
             num = _norm_num(m.group(1))
@@ -254,19 +274,19 @@ def extract_component_value(
 
     # 3. Inductor / Choke (e.g. "12 uH", "30 mH", "100 nH")
     is_ind = pfx == "L" or any(w in blob for w in ("inductor", "choke", "cmc "))
-    if is_ind and not any(w in blob for w in ("mosfet", "driver", "regulator", "converter")):
+    if is_ind and not re.search(r"\b(?:mosfet|driver|regulator|converter|transformer)\b", blob):
         m = _IND_VAL_RE.search(desc) or _IND_VAL_RE.search(title)
         if m:
             num = _norm_num(m.group(1))
             unit_pfx = (m.group(2) or "").replace("µ", "u").replace("μ", "u").lower()
             return f"{num} {unit_pfx}H"
 
-    # 4. Resistor / Thermistor / Potentiometer (e.g. "100 Ohms", "4.7 kOhms", "1 MOhms")
+    # 4. Resistor / Thermistor / Potentiometer (e.g. "100 Ohms", "4.7 kOhms", "1 MOhms", "0 Ohms")
     is_res = (
         pfx in ("R", "RT", "RV", "RN")
         or any(w in blob for w in ("resistor", "thermistor", "potentiometer", "thick film", "thin film", "current sense"))
     )
-    if is_res and not any(w in blob for w in ("mosfet", "transistor", "driver", "regulator", "amplifier")):
+    if is_res and not re.search(r"\b(?:mosfet|transistor|driver|regulator|amplifier)\b", blob):
         m = _RES_OHM_RE.search(desc) or _RES_OHM_RE.search(title)
         if m:
             num = _norm_num(m.group(1))
@@ -277,11 +297,17 @@ def extract_component_value(
         if m2:
             num = _norm_num(m2.group(1))
             up = m2.group(2)
-            unit = "Ohms" if up == "R" else f"{up}Ohms"
+            unit = "Ohms" if up == "R" else ("kOhms" if up in ("k", "K") else f"{up}Ohms")
             return f"{num} {unit}"
+        # Fallback for old IntLibs where 'Ω' was stripped (e.g. "125mW 200 150V", "100 125mW 150V")
+        m3 = _RES_BARE_AFTER_PWR_RE.search(desc) or _RES_BARE_LEAD_RE.search(desc)
+        if m3:
+            num = _norm_num(m3.group(1))
+            return f"{num} Ohms"
 
-    # 5. Fuse (e.g. "2 A", "500 mA")
-    is_fuse = pfx == "F" or ("fuse" in blob and "holder" not in blob and "mosfet" not in blob)
+    # 5. Fuse (e.g. "2 A", "500 mA") — exclude fuse holders / brackets / clips!
+    is_fuse_holder = bool(re.search(r"\b(?:holder|bracket|clip|block|base)\b", blob))
+    is_fuse = (pfx == "F" or "fuse" in blob) and not is_fuse_holder and "mosfet" not in blob
     if is_fuse:
         m = _FUSE_CUR_RE.search(desc) or _FUSE_CUR_RE.search(title)
         if m:
@@ -289,9 +315,9 @@ def extract_component_value(
             up = m.group(2) or ""
             return f"{num} {up}A"
 
-    # 6. Crystal / Resonator (e.g. "8 MHz", "32.768 kHz")
+    # 6. Crystal / Resonator (e.g. "8 MHz", "8.192 MHz", "32.768 kHz")
     is_xtal = pfx in ("Y", "X") or any(w in blob for w in ("crystal", "resonator", "oscillator"))
-    if is_xtal and not any(w in blob for w in ("mcu", "microcontroller", "driver", "regulator", "ic ")):
+    if is_xtal and not re.search(r"\b(?:mcu|microcontroller|driver|regulator|ic)\b", blob):
         m = _XTAL_FREQ_RE.search(desc) or _XTAL_FREQ_RE.search(title)
         if m:
             num = _norm_num(m.group(1))
