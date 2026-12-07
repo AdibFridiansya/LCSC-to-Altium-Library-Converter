@@ -670,10 +670,12 @@ class LcscToIntLibApp(ctk.CTk):
         def on_press(e) -> None:
             min_w, max_w = get_bounds()
             start_w = int(get_width())
+            dpi_scale = float(self._get_window_scaling() or 1.0)
             state.update(
                 dragging=True,
                 x_press=e.x_root,
                 start_w=start_w,
+                scale=dpi_scale,
                 min_w=min_w,
                 max_w=max(min_w, max_w),
                 target_w=max(min_w, min(max_w, start_w)),
@@ -692,16 +694,17 @@ class LcscToIntLibApp(ctk.CTk):
         def on_motion(e) -> None:
             if not state["dragging"]:
                 return
-            dx = e.x_root - state["x_press"]
+            dpi_scale = state.get("scale", 1.0)
+            dx_logical = int(round((e.x_root - state["x_press"]) / dpi_scale))
             # Dragging left (dx < 0) widens the right panel; clamp within [min_w, max_w]
-            raw_w = state["start_w"] - dx
+            raw_w = state["start_w"] - dx_logical
             clamped_w = max(state["min_w"], min(state["max_w"], raw_w))
             state["target_w"] = clamped_w
-            clamped_dx = state["start_w"] - clamped_w
+            clamped_dx_phys = int(round((state["start_w"] - clamped_w) * dpi_scale))
             ghost = state.get("ghost")
             if ghost is not None:
                 ghost.place(
-                    x=state["base_sash_x"] + clamped_dx + 1,
+                    x=state["base_sash_x"] + clamped_dx_phys + 1,
                     y=sash.winfo_y(),
                     width=3,
                     height=max(40, sash.winfo_height()),
@@ -1122,7 +1125,9 @@ class LcscToIntLibApp(ctk.CTk):
                     self.after_cancel(self._props_wrap_after_id)
                 except Exception:
                     pass
-            target_wrap = max(140, e.width - 118)
+            dpi_scale = float(self._get_window_scaling() or 1.0)
+            logical_w = e.width / dpi_scale
+            target_wrap = max(130, int(round(logical_w - 118)))
             self._props_wrap_after_id = self.after(
                 30,
                 lambda tw=target_wrap: [
@@ -1134,8 +1139,9 @@ class LcscToIntLibApp(ctk.CTk):
 
         # Draggable Altium-style horizontal slider between Component Properties and Symbol Preview Card
         def _sym_card_bounds() -> tuple[int, int]:
-            total_w = comp_body.winfo_width()
-            max_w = max(224, min(420, total_w - 490)) if total_w > 200 else 360
+            dpi_scale = float(self._get_window_scaling() or 1.0)
+            total_logical = comp_body.winfo_width() / dpi_scale
+            max_w = max(224, min(420, int(total_logical - 480))) if total_logical > 200 else 360
             return (224, max_w)
 
         def _commit_sym_card_w(new_w: int) -> None:
@@ -1485,8 +1491,9 @@ class LcscToIntLibApp(ctk.CTk):
 
         # Draggable Altium-style horizontal slider + Collapsible 3D/2D Footprint Preview Pane
         def _preview_pane_bounds() -> tuple[int, int]:
-            total_w = hist_body.winfo_width()
-            max_w = max(210, min(560, total_w - 280)) if total_w > 300 else 540
+            dpi_scale = float(self._get_window_scaling() or 1.0)
+            total_logical = hist_body.winfo_width() / dpi_scale
+            max_w = max(210, min(560, int(total_logical - 280))) if total_logical > 300 else 540
             return (190, max_w)
 
         def _commit_preview_pane_w(new_w: int) -> None:
