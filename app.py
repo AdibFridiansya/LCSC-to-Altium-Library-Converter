@@ -487,8 +487,8 @@ class LcscToIntLibApp(ctk.CTk):
         self._active_http_session: requests.Session | None = None
         self._is_fetching = False
         self._closing = False
-        self._preview_pane_width = max(190, min(540, int(self.cfg.get("preview_pane_width", 295))))
-        self._sym_card_width = max(210, min(420, int(self.cfg.get("sym_card_width", 244))))
+        self._preview_pane_width = max(200, min(540, int(self.cfg.get("preview_pane_width", 295))))
+        self._sym_card_width = max(232, min(440, int(self.cfg.get("sym_card_width", 248))))
         self._sym_resize_after_id: str | None = None
         self._catalog_entries: list[CelestialCatalogEntry] | None = None
         self.is_busy = False
@@ -622,30 +622,51 @@ class LcscToIntLibApp(ctk.CTk):
         self,
         parent: ctk.CTkBaseClass,
         *,
-        on_drag_delta,
+        on_drag_start,
+        on_drag_total,
         on_release=None,
     ) -> tk.Frame:
-        """Create a sleek Altium-style draggable vertical sash bar (horizontal resize slider)."""
+        """Create a smooth, 60fps-coalesced draggable vertical sash bar (horizontal slider)."""
         sash = tk.Frame(parent, bg=BORDER_PANEL, width=5, cursor="sb_h_double_arrow")
-        state = {"x0": 0}
+        state: dict = {"x0": 0, "pending_dx": 0, "after_id": None, "dragging": False}
+
+        def flush_drag() -> None:
+            state["after_id"] = None
+            if state["dragging"]:
+                on_drag_total(state["pending_dx"])
 
         def on_enter(_e) -> None:
-            sash.configure(bg=ALTIUM_BLUE)
+            if not state["dragging"]:
+                sash.configure(bg=ALTIUM_BLUE)
 
         def on_leave(_e) -> None:
-            sash.configure(bg=BORDER_PANEL)
+            if not state["dragging"]:
+                sash.configure(bg=BORDER_PANEL)
 
         def on_press(e) -> None:
             state["x0"] = e.x_root
+            state["pending_dx"] = 0
+            state["dragging"] = True
             sash.configure(bg=ALTIUM_BLUE_HOVER)
+            on_drag_start()
 
         def on_motion(e) -> None:
-            dx = e.x_root - state["x0"]
-            if dx != 0:
-                state["x0"] = e.x_root
-                on_drag_delta(dx)
+            if not state["dragging"]:
+                return
+            state["pending_dx"] = e.x_root - state["x0"]
+            if state["after_id"] is None:
+                state["after_id"] = self.after(16, flush_drag)
 
         def on_up(_e) -> None:
+            if state["after_id"] is not None:
+                try:
+                    self.after_cancel(state["after_id"])
+                except Exception:
+                    pass
+                state["after_id"] = None
+            if state["dragging"]:
+                on_drag_total(state["pending_dx"])
+                state["dragging"] = False
             sash.configure(bg=BORDER_PANEL)
             if on_release:
                 on_release()
@@ -890,6 +911,7 @@ class LcscToIntLibApp(ctk.CTk):
         self.hits_frame.grid_columnconfigure(0, weight=1)
 
         # Vertical resizable splitter (Component Properties + Export  ↕  Recent Exports & 3D Preview)
+        # opaqueresize=False prevents CustomTkinter canvas ghosting/flicker during drag on Windows
         self.search_vpaned = tk.PanedWindow(
             parent,
             orient="vertical",
@@ -898,7 +920,7 @@ class LcscToIntLibApp(ctk.CTk):
             sashrelief="flat",
             sashpad=0,
             bd=0,
-            opaqueresize=True,
+            opaqueresize=False,
         )
         self.search_vpaned.grid(row=1, column=0, sticky="nsew")
 
@@ -1039,18 +1061,22 @@ class LcscToIntLibApp(ctk.CTk):
             self._prop_labels[key] = val_lbl
 
         # Draggable horizontal slider between Component Properties and Symbol Preview Card
-        def _drag_sym_card(dx: int) -> None:
-            new_w = max(210, min(420, self._sym_card_width - dx))
+        sym_drag_base = {"w": self._sym_card_width}
+
+        def _start_sym_card_drag() -> None:
+            sym_drag_base["w"] = self._sym_card_width
+
+        def _drag_sym_card(total_dx: int) -> None:
+            new_w = max(232, min(440, sym_drag_base["w"] - total_dx))
             if new_w != self._sym_card_width:
                 self._sym_card_width = new_w
                 self.sym_card.configure(width=new_w)
-                self.sym_preview_box.configure(width=max(180, new_w - 12))
                 if self._sym_resize_after_id is not None:
                     try:
                         self.after_cancel(self._sym_resize_after_id)
                     except Exception:
                         pass
-                self._sym_resize_after_id = self.after(45, self._render_symbol_preview_card)
+                self._sym_resize_after_id = self.after(90, self._render_symbol_preview_card)
 
         def _save_sym_card_w() -> None:
             self.cfg["sym_card_width"] = self._sym_card_width
@@ -1058,7 +1084,10 @@ class LcscToIntLibApp(ctk.CTk):
             self._render_symbol_preview_card()
 
         self.sym_sash = self._make_drag_sash(
-            comp_body, on_drag_delta=_drag_sym_card, on_release=_save_sym_card_w
+            comp_body,
+            on_drag_start=_start_sym_card_drag,
+            on_drag_total=_drag_sym_card,
+            on_release=_save_sym_card_w,
         )
         self.sym_sash.grid(row=0, column=2, padx=(0, 4), pady=8, sticky="ns")
 
@@ -1129,14 +1158,13 @@ class LcscToIntLibApp(ctk.CTk):
 
         self.sym_preview_box = ctk.CTkFrame(
             sym_card,
-            width=max(180, self._sym_card_width - 12),
             height=116,
             corner_radius=2,
             fg_color="#FAF9F0",
             border_width=1,
             border_color=BORDER_INPUT,
         )
-        self.sym_preview_box.grid(row=1, column=0, padx=5, pady=(0, 4))
+        self.sym_preview_box.grid(row=1, column=0, padx=5, pady=(0, 4), sticky="ew")
         self.sym_preview_box.grid_propagate(False)
 
         self.sym_preview_label = ctk.CTkLabel(
@@ -1386,8 +1414,13 @@ class LcscToIntLibApp(ctk.CTk):
         self.empty_hist_lbl.pack(pady=18)
 
         # Draggable horizontal slider + Collapsible Altium 3D/2D Footprint Preview Pane
-        def _drag_preview_pane(dx: int) -> None:
-            new_w = max(190, min(540, self._preview_pane_width - dx))
+        preview_drag_base = {"w": self._preview_pane_width}
+
+        def _start_preview_drag() -> None:
+            preview_drag_base["w"] = self._preview_pane_width
+
+        def _drag_preview_pane(total_dx: int) -> None:
+            new_w = max(200, min(540, preview_drag_base["w"] - total_dx))
             if new_w != self._preview_pane_width:
                 self._preview_pane_width = new_w
                 self.preview_pane.configure(width=new_w)
@@ -1398,7 +1431,10 @@ class LcscToIntLibApp(ctk.CTk):
             self.preview_pane._render(hq=True)
 
         self.preview_divider = self._make_drag_sash(
-            hist_body, on_drag_delta=_drag_preview_pane, on_release=_save_preview_pane_w
+            hist_body,
+            on_drag_start=_start_preview_drag,
+            on_drag_total=_drag_preview_pane,
+            on_release=_save_preview_pane_w,
         )
         self.preview_pane = AltiumPreviewPane(hist_body, on_hide=self._hide_preview_pane)
         self.preview_pane.configure(width=self._preview_pane_width)
@@ -1454,7 +1490,7 @@ class LcscToIntLibApp(ctk.CTk):
             sashrelief="flat",
             sashpad=0,
             bd=0,
-            opaqueresize=True,
+            opaqueresize=False,
         )
         self.integrate_vpaned.grid(row=0, column=0, sticky="nsew")
 
@@ -2298,7 +2334,7 @@ class LcscToIntLibApp(ctk.CTk):
             sashrelief="flat",
             sashpad=0,
             bd=0,
-            opaqueresize=True,
+            opaqueresize=False,
         )
         paned.grid(row=0, column=0, padx=8, pady=8, sticky="nsew")
 
