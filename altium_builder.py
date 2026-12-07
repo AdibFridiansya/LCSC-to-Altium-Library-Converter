@@ -146,6 +146,137 @@ def suggested_intlib_filename(title: str, fallback_lcsc: str) -> str:
     return f"{_sanitize_filename(title, fallback_lcsc)}.IntLib"
 
 
+# ---------------------------------------------------------------------------
+# Smart Component Value Formatter ("<Number> <Unit>", e.g. "100 Ohms", "12 uH", "100 nF")
+# ---------------------------------------------------------------------------
+_NON_PASSIVE_HINTS = (
+    "mosfet", "transistor", "bjt", "igbt", "diode", "rectifier", "tvs", "esd", "led",
+    "regulator", "ldo", "buck", "boost", "converter", "ac/dc", "dc-dc", "dc/dc", "power module",
+    "opamp", "op-amp", "amplifier", "comparator", "mcu", "microcontroller", "fpga", "ic ",
+    "driver", "controller", "sensor", "isolator", "optocoupler", "optoisolator",
+    "connector", "header", "socket", "jack", "usb", "terminal", "switch", "button", "relay",
+)
+
+_CAP_VAL_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(p|n|u|µ|μ|m)?F\b", re.IGNORECASE)
+_IND_VAL_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(p|n|u|µ|μ|m)?H\b")
+_RES_OHM_RE = re.compile(
+    r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(m|k|K|M|G)?\s*(?:Ω|Ohm(?:s)?)\b",
+    re.IGNORECASE,
+)
+_RES_SHORT_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(k|M|R)\b")
+_FUSE_CUR_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(m)?A\b")
+_XTAL_FREQ_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(k|M|G)?Hz\b", re.IGNORECASE)
+
+
+def _norm_num(num_str: str) -> str:
+    if "." in num_str:
+        num_str = num_str.rstrip("0").rstrip(".")
+    return num_str or "0"
+
+
+def extract_component_value(
+    *,
+    description: str = "",
+    category: str = "",
+    title: str = "",
+    mpn: str = "",
+    prefix: str = "",
+    fallback: str = "",
+) -> str:
+    """Extract clean '<Number> <Unit>' Value for passives/fuses/crystals, else keep part name.
+
+    Examples:
+        '100nF ±10% 310V Safety Capacitor' -> '100 nF'
+        '10uF 25V X5R MLCC'                -> '10 uF'
+        '100Ω ±1% 0603 Chip Resistor'      -> '100 Ohms'
+        '4.7kΩ ±1% 0603 Chip Resistor'     -> '4.7 kOhms'
+        '12uH 2.5A Power Inductor'         -> '12 uH'
+        '2A Ceramic Tube Fuse'             -> '2 A'
+        'HI-LINK HLK-20M05'                -> 'HI-LINK HLK-20M05'
+    """
+    fb = _sanitize_cp1252(fallback or title or mpn)
+    desc = str(description or "")
+    cat = str(category or "")
+    pfx = (prefix or "").strip().upper().rstrip("?")
+    blob = f"{cat} {desc} {title}".lower()
+
+    # Never overwrite active ICs, MOSFETs, diodes, power modules, or connectors
+    is_explicit_passive_pfx = pfx in ("R", "RT", "RV", "RN", "C", "L", "FB", "F", "Y", "X")
+    if not is_explicit_passive_pfx and any(h in blob for h in _NON_PASSIVE_HINTS):
+        return fb
+
+    # 1. Capacitor (e.g. "100 nF", "10 uF", "22 pF")
+    is_cap = (
+        pfx == "C"
+        or any(w in blob for w in ("capacitor", "mlcc", "tantalum", "electrolytic", "supercapacitor", "safety cap"))
+    )
+    if is_cap and not any(w in blob for w in ("mosfet", "transistor", "diode", "tvs", "esd", "crystal")):
+        m = _CAP_VAL_RE.search(desc) or _CAP_VAL_RE.search(title)
+        if m:
+            num = _norm_num(m.group(1))
+            unit_pfx = (m.group(2) or "").replace("µ", "u").replace("μ", "u").lower()
+            return f"{num} {unit_pfx}F"
+
+    # 2. Ferrite Bead (impedance in Ohms, e.g. "600 Ohms")
+    is_ferrite = pfx == "FB" or any(w in blob for w in ("ferrite bead", "ferrite chip", "emi bead"))
+    if is_ferrite:
+        m = _RES_OHM_RE.search(desc) or _RES_OHM_RE.search(title)
+        if m:
+            num = _norm_num(m.group(1))
+            up = m.group(2) or ""
+            up_norm = "k" if up in ("k", "K") else up
+            return f"{num} {up_norm}Ohms"
+
+    # 3. Inductor / Choke (e.g. "12 uH", "30 mH", "100 nH")
+    is_ind = pfx == "L" or any(w in blob for w in ("inductor", "choke", "cmc "))
+    if is_ind and not any(w in blob for w in ("mosfet", "driver", "regulator", "converter")):
+        m = _IND_VAL_RE.search(desc) or _IND_VAL_RE.search(title)
+        if m:
+            num = _norm_num(m.group(1))
+            unit_pfx = (m.group(2) or "").replace("µ", "u").replace("μ", "u").lower()
+            return f"{num} {unit_pfx}H"
+
+    # 4. Resistor / Thermistor / Potentiometer (e.g. "100 Ohms", "4.7 kOhms", "1 MOhms")
+    is_res = (
+        pfx in ("R", "RT", "RV", "RN")
+        or any(w in blob for w in ("resistor", "thermistor", "potentiometer", "thick film", "thin film", "current sense"))
+    )
+    if is_res and not any(w in blob for w in ("mosfet", "transistor", "driver", "regulator", "amplifier")):
+        m = _RES_OHM_RE.search(desc) or _RES_OHM_RE.search(title)
+        if m:
+            num = _norm_num(m.group(1))
+            up = m.group(2) or ""
+            up_norm = "k" if up in ("k", "K") else ("M" if up == "M" else ("G" if up == "G" else ("m" if up == "m" else "")))
+            return f"{num} {up_norm}Ohms"
+        m2 = _RES_SHORT_RE.search(desc)
+        if m2:
+            num = _norm_num(m2.group(1))
+            up = m2.group(2)
+            unit = "Ohms" if up == "R" else f"{up}Ohms"
+            return f"{num} {unit}"
+
+    # 5. Fuse (e.g. "2 A", "500 mA")
+    is_fuse = pfx == "F" or ("fuse" in blob and "holder" not in blob and "mosfet" not in blob)
+    if is_fuse:
+        m = _FUSE_CUR_RE.search(desc) or _FUSE_CUR_RE.search(title)
+        if m:
+            num = _norm_num(m.group(1))
+            up = m.group(2) or ""
+            return f"{num} {up}A"
+
+    # 6. Crystal / Resonator (e.g. "8 MHz", "32.768 kHz")
+    is_xtal = pfx in ("Y", "X") or any(w in blob for w in ("crystal", "resonator", "oscillator"))
+    if is_xtal and not any(w in blob for w in ("mcu", "microcontroller", "driver", "regulator", "ic ")):
+        m = _XTAL_FREQ_RE.search(desc) or _XTAL_FREQ_RE.search(title)
+        if m:
+            num = _norm_num(m.group(1))
+            up = m.group(2) or ""
+            up_norm = "k" if up in ("k", "K") else ("M" if up in ("m", "M") else ("G" if up in ("g", "G") else ""))
+            return f"{num} {up_norm}Hz"
+
+    return fb
+
+
 def _sanitize_cp1252(raw: str, max_len: int = 240) -> str:
     """Keep only CP1252-encodable printable text without Altium '|' record delimiter."""
     if not raw:
@@ -604,8 +735,17 @@ def _attach_symbol_metadata(
     clean_lcsc_url = _sanitize_cp1252(meta.lcsc_url, max_len=500)
     clean_ds_url = _sanitize_cp1252(meta.datasheet_url, max_len=500)
 
+    smart_value = extract_component_value(
+        description=meta.description,
+        category=meta.category,
+        title=symbol_display_name,
+        mpn=clean_mpn,
+        prefix=prefix_clean,
+        fallback=symbol_display_name,
+    )
+
     bom_params: list[tuple[str, str]] = [
-        ("Value", _sanitize_cp1252(symbol_display_name)),
+        ("Value", _sanitize_cp1252(smart_value)),
         # Standard BOM / JLCPCB columns
         ("LCSC Part #", meta.lcsc_id),
         ("Manufacturer", clean_mfr),

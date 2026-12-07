@@ -10,6 +10,8 @@ from pathlib import Path
 
 from altium_monkey import AltiumIntLib, AltiumPcbLib, AltiumSchLib
 
+from altium_builder import extract_component_value
+
 
 @dataclass
 class IntLibFileInfo:
@@ -148,6 +150,45 @@ def _sanitize_schlib_for_intlib(schlib: AltiumSchLib) -> None:
         clean_desc = _clean_cp1252(sym.description)
         sym.description = clean_desc
 
+        # Gather context for automatic Value normalization ("100 nF", "100 Ohms", "12 uH", "2 A", etc.)
+        sym_title = _clean_cp1252(getattr(sym, "original_name", None) or getattr(sym, "name", "") or "")
+        sym_prefix = ""
+        if getattr(sym, "designators", None):
+            sym_prefix = _clean_cp1252(str(sym.designators[0].text or ""))
+        sym_category = ""
+        cur_val_text = ""
+        if sym.raw_records:
+            for r in sym.raw_records:
+                if not isinstance(r, dict):
+                    continue
+                rt = str(r.get("RECORD", ""))
+                if rt == "34" and not sym_prefix:
+                    sym_prefix = _clean_cp1252(str(r.get("Text", "")))
+                elif rt == "41":
+                    rn = str(r.get("Name", "")).casefold()
+                    if rn == "category" and not sym_category:
+                        sym_category = _clean_cp1252(str(r.get("Text", "")))
+                    elif rn == "value" and not cur_val_text:
+                        cur_val_text = _clean_cp1252(str(r.get("Text", "")))
+        for p in sym.parameters:
+            if isinstance(p, AltiumSchDesignator):
+                continue
+            rn = str(p.name or "").casefold()
+            if rn == "category" and not sym_category:
+                sym_category = _clean_cp1252(str(p.text or ""))
+            elif rn == "value" and not cur_val_text:
+                cur_val_text = _clean_cp1252(str(p.text or ""))
+
+        smart_val = _clean_cp1252(
+            extract_component_value(
+                description=clean_desc,
+                category=sym_category,
+                title=sym_title,
+                prefix=sym_prefix,
+                fallback=cur_val_text or sym_title,
+            )
+        )
+
         # 1. Clean OOP component_record if present
         if isinstance(sym.component_record, dict):
             _sanitize_raw_record_value(sym.component_record, "ComponentDescription")
@@ -181,10 +222,10 @@ def _sanitize_schlib_for_intlib(schlib: AltiumSchLib) -> None:
                         continue
                     if folded == "comment":
                         if ptext != "=Value":
-                            if not has_value_rec and ptext:
+                            if not has_value_rec and (smart_val or ptext):
                                 val_rec = dict(rec)
                                 val_rec["Name"] = "Value"
-                                val_rec["Text"] = ptext
+                                val_rec["Text"] = smart_val or ptext
                                 val_rec["IsHidden"] = "T"
                                 val_rec.pop("%UTF8%Text", None)
                                 extra_value_records.append(val_rec)
@@ -195,6 +236,8 @@ def _sanitize_schlib_for_intlib(schlib: AltiumSchLib) -> None:
                         seen_param_names.add(folded)
                         cleaned_records.append(rec)
                         continue
+                    if folded == "value" and smart_val:
+                        ptext = smart_val
                     rec["Name"] = pname
                     rec["Text"] = ptext
                     rec.pop("%UTF8%Name", None)
@@ -231,6 +274,9 @@ def _sanitize_schlib_for_intlib(schlib: AltiumSchLib) -> None:
                 continue
             if folded == "comment":
                 param.text = "=Value"
+            elif folded == "value" and smart_val:
+                param.name = "Value"
+                param.text = smart_val
             else:
                 param.name = pname
                 param.text = _clean_cp1252(param.text)
