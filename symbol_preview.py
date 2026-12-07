@@ -128,6 +128,15 @@ def _compute_bounds_mils(symbol: Any) -> tuple[float, float, float, float]:
         for px, py in _sample_arc_mils(c.x_mils, c.y_mils, rad, rad, a.start_angle, a.end_angle):
             add_pt(px, py)
 
+    for ea in getattr(symbol, "elliptical_arcs", []):
+        if getattr(ea, "owner_part_id", 1) not in (0, 1):
+            continue
+        c = ea.location_mils
+        rx = float(ea.radius_mils)
+        ry = float(getattr(ea, "secondary_radius_mils", None) or rx)
+        for px, py in _sample_arc_mils(c.x_mils, c.y_mils, rx, ry, ea.start_angle, ea.end_angle):
+            add_pt(px, py)
+
     for e in symbol.ellipses:
         if getattr(e, "owner_part_id", 1) not in (0, 1):
             continue
@@ -274,7 +283,7 @@ def render_symbol_preview(
         p2 = to_px(ln.corner_mils.x_mils, ln.corner_mils.y_mils)
         draw.line([p1, p2], fill=_rgb(ln.color_rgb, (0, 0, 255)), width=stroke_w(ln.line_width))
 
-    # 7. Arcs
+    # 7. Arcs & Elliptical Arcs
     for a in symbol.arcs:
         if getattr(a, "owner_part_id", 1) not in (0, 1):
             continue
@@ -286,6 +295,19 @@ def render_symbol_preview(
         ]
         if len(arc_pts) >= 2:
             draw.line(arc_pts, fill=_rgb(a.color_rgb, (0, 0, 255)), width=stroke_w(a.line_width), joint="curve")
+
+    for ea in getattr(symbol, "elliptical_arcs", []):
+        if getattr(ea, "owner_part_id", 1) not in (0, 1):
+            continue
+        c = ea.location_mils
+        rx = float(ea.radius_mils)
+        ry = float(getattr(ea, "secondary_radius_mils", None) or rx)
+        arc_pts = [
+            to_px(px, py)
+            for px, py in _sample_arc_mils(c.x_mils, c.y_mils, rx, ry, ea.start_angle, ea.end_angle)
+        ]
+        if len(arc_pts) >= 2:
+            draw.line(arc_pts, fill=_rgb(ea.color_rgb, (0, 0, 255)), width=stroke_w(ea.line_width), joint="curve")
 
     # 8. Beziers
     for bz in symbol.beziers:

@@ -34,11 +34,16 @@ from altium_builder import (
 from celestial_symbols import (
     CELESTIAL_TEMPLATES,
     TEMPLATES_BY_LABEL,
+    CelestialCatalogEntry,
     CelestialTemplate,
     PinMappingResult,
+    get_catalog_categories,
     get_celestial_cache_path,
+    load_celestial_catalog_index,
     load_celestial_symbol,
+    make_dynamic_template,
     resolve_pin_mapping,
+    search_celestial_catalog,
     suggest_celestial_template,
 )
 from easyeda_parser import parse_easyeda_footprint
@@ -125,6 +130,8 @@ def _load_config() -> dict:
         "save_sources": False,
         "altium_native_style": True,
         "auto_celestial": True,
+        "preview_pane_width": 295,
+        "sym_card_width": 244,
     }
 
 
@@ -460,7 +467,13 @@ class LcscToIntLibApp(ctk.CTk):
         self._active_cancel_event: threading.Event | None = None
         self._active_http_session: requests.Session | None = None
         self._is_fetching = False
+        self._closing = False
+        self._preview_pane_width = max(190, min(540, int(self.cfg.get("preview_pane_width", 295))))
+        self._sym_card_width = max(210, min(420, int(self.cfg.get("sym_card_width", 244))))
+        self._sym_resize_after_id: str | None = None
+        self._catalog_entries: list[CelestialCatalogEntry] | None = None
         self.is_busy = False
+        self.protocol("WM_DELETE_WINDOW", self._on_close_window)
         self._last_clipboard_raw = ""
         self._last_auto_lcsc = ""
         self._history_count = 0
@@ -561,6 +574,69 @@ class LcscToIntLibApp(ctk.CTk):
                 self.wm_iconphoto(True, *self._win_icon_photos)
         except Exception:
             pass
+
+    def _safe_after(self, delay_ms: int, fn) -> None:
+        """Schedule a Tk callback safely, ignoring closed/destroyed window states."""
+        if self._closing:
+            return
+        try:
+            if self.winfo_exists():
+                self.after(delay_ms, fn)
+        except Exception:
+            pass
+
+    def _on_close_window(self) -> None:
+        self._closing = True
+        try:
+            if self._active_cancel_event is not None:
+                self._active_cancel_event.set()
+            if self._active_http_session is not None:
+                self._active_http_session.close()
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+    def _make_drag_sash(
+        self,
+        parent: ctk.CTkBaseClass,
+        *,
+        on_drag_delta,
+        on_release=None,
+    ) -> tk.Frame:
+        """Create a sleek Altium-style draggable vertical sash bar (horizontal resize slider)."""
+        sash = tk.Frame(parent, bg=BORDER_PANEL, width=5, cursor="sb_h_double_arrow")
+        state = {"x0": 0}
+
+        def on_enter(_e) -> None:
+            sash.configure(bg=ALTIUM_BLUE)
+
+        def on_leave(_e) -> None:
+            sash.configure(bg=BORDER_PANEL)
+
+        def on_press(e) -> None:
+            state["x0"] = e.x_root
+            sash.configure(bg=ALTIUM_BLUE_HOVER)
+
+        def on_motion(e) -> None:
+            dx = e.x_root - state["x0"]
+            if dx != 0:
+                state["x0"] = e.x_root
+                on_drag_delta(dx)
+
+        def on_up(_e) -> None:
+            sash.configure(bg=BORDER_PANEL)
+            if on_release:
+                on_release()
+
+        sash.bind("<Enter>", on_enter)
+        sash.bind("<Leave>", on_leave)
+        sash.bind("<ButtonPress-1>", on_press)
+        sash.bind("<B1-Motion>", on_motion)
+        sash.bind("<ButtonRelease-1>", on_up)
+        return sash
 
     # ------------------------------------------------------------------
     # Altium Panel Section Helper
@@ -709,10 +785,34 @@ class LcscToIntLibApp(ctk.CTk):
     # ==================================================================
     def _build_search_page(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
-        parent.grid_rowconfigure(3, weight=1)
+        parent.grid_rowconfigure(0, weight=1)
+
+        # Vertical resizable splitter (Search/Properties/Export  ↕  Recent Exports & 3D Preview)
+        self.search_vpaned = tk.PanedWindow(
+            parent,
+            orient="vertical",
+            bg=BG_WINDOW,
+            sashwidth=6,
+            sashrelief="flat",
+            sashpad=0,
+            bd=0,
+            opaqueresize=True,
+        )
+        self.search_vpaned.grid(row=0, column=0, sticky="nsew")
+
+        top_pane = ctk.CTkFrame(self.search_vpaned, fg_color=BG_WINDOW, corner_radius=0)
+        top_pane.grid_columnconfigure(0, weight=1)
+        top_pane.grid_rowconfigure(1, weight=1)
+
+        bottom_pane = ctk.CTkFrame(self.search_vpaned, fg_color=BG_WINDOW, corner_radius=0)
+        bottom_pane.grid_columnconfigure(0, weight=1)
+        bottom_pane.grid_rowconfigure(0, weight=1)
+
+        self.search_vpaned.add(top_pane, minsize=355, stretch="never")
+        self.search_vpaned.add(bottom_pane, minsize=120, stretch="always")
 
         # 1. Search Bar Section
-        search_outer, search_body = self._make_section(parent, "Search")
+        search_outer, search_body = self._make_section(top_pane, "Search")
         search_outer.grid(row=0, column=0, padx=8, pady=(8, 4), sticky="ew")
         search_body.grid_columnconfigure(0, weight=1)
 
@@ -794,10 +894,13 @@ class LcscToIntLibApp(ctk.CTk):
         self.hits_frame.grid_columnconfigure(0, weight=1)
 
         # 2. Component Properties Section
-        comp_outer, comp_body = self._make_section(parent, "Component Properties")
-        comp_outer.grid(row=1, column=0, padx=8, pady=4, sticky="ew")
+        comp_outer, comp_body = self._make_section(top_pane, "Component Properties")
+        comp_outer.grid(row=1, column=0, padx=8, pady=4, sticky="nsew")
+        comp_outer.grid_rowconfigure(1, weight=1)
+        comp_body.grid_rowconfigure(0, weight=1)
         comp_body.grid_columnconfigure(1, weight=1)
         comp_body.grid_columnconfigure(2, weight=0)
+        comp_body.grid_columnconfigure(3, weight=0)
 
         self.thumb_box = ctk.CTkFrame(
             comp_body,
@@ -914,18 +1017,43 @@ class LcscToIntLibApp(ctk.CTk):
             val_lbl.grid(row=row_i, column=1, pady=1, sticky="ew")
             self._prop_labels[key] = val_lbl
 
+        # Draggable horizontal slider between Component Properties and Symbol Preview Card
+        def _drag_sym_card(dx: int) -> None:
+            new_w = max(210, min(420, self._sym_card_width - dx))
+            if new_w != self._sym_card_width:
+                self._sym_card_width = new_w
+                self.sym_card.configure(width=new_w)
+                self.sym_preview_box.configure(width=max(180, new_w - 12))
+                if self._sym_resize_after_id is not None:
+                    try:
+                        self.after_cancel(self._sym_resize_after_id)
+                    except Exception:
+                        pass
+                self._sym_resize_after_id = self.after(45, self._render_symbol_preview_card)
+
+        def _save_sym_card_w() -> None:
+            self.cfg["sym_card_width"] = self._sym_card_width
+            _save_config(self.cfg)
+            self._render_symbol_preview_card()
+
+        self.sym_sash = self._make_drag_sash(
+            comp_body, on_drag_delta=_drag_sym_card, on_release=_save_sym_card_w
+        )
+        self.sym_sash.grid(row=0, column=2, padx=(0, 4), pady=8, sticky="ns")
+
         # Right-hand Schematic Symbol Preview & Source Selector Card (EasyEDA vs Celestial)
-        sym_card = ctk.CTkFrame(
+        self.sym_card = ctk.CTkFrame(
             comp_body,
-            width=236,
+            width=self._sym_card_width,
             fg_color=BG_ROW_ALT,
             corner_radius=2,
             border_width=1,
             border_color=BORDER_PANEL,
         )
-        sym_card.grid(row=0, column=2, padx=(0, 10), pady=8, sticky="ns")
-        sym_card.grid_propagate(False)
-        sym_card.grid_columnconfigure(0, weight=1)
+        self.sym_card.grid(row=0, column=3, padx=(0, 10), pady=8, sticky="ns")
+        self.sym_card.grid_propagate(False)
+        self.sym_card.grid_columnconfigure(0, weight=1)
+        sym_card = self.sym_card
 
         sym_hdr = ctk.CTkFrame(sym_card, fg_color="transparent")
         sym_hdr.grid(row=0, column=0, padx=5, pady=(5, 4), sticky="ew")
@@ -974,14 +1102,13 @@ class LcscToIntLibApp(ctk.CTk):
             hover_color=BG_BTN_HOVER,
             text_color=TEXT_PRIMARY,
             font=ctk.CTkFont(family=FONT_UI, size=11),
-            state="disabled",
             command=self._open_symbol_compare_dialog,
         )
         self.btn_sym_compare.grid(row=0, column=2)
 
         self.sym_preview_box = ctk.CTkFrame(
             sym_card,
-            width=224,
+            width=max(180, self._sym_card_width - 12),
             height=116,
             corner_radius=2,
             fg_color="#FAF9F0",
@@ -1001,9 +1128,13 @@ class LcscToIntLibApp(ctk.CTk):
         self.sym_preview_label.place(relx=0.5, rely=0.5, anchor="center")
         self.sym_preview_label.bind("<Button-1>", lambda _e: self._open_symbol_compare_dialog())
 
+        tpl_row = ctk.CTkFrame(sym_card, fg_color="transparent")
+        tpl_row.grid(row=2, column=0, padx=5, pady=(0, 3), sticky="ew")
+        tpl_row.grid_columnconfigure(0, weight=1)
+
         self.celestial_tpl_var = ctk.StringVar(value=CELESTIAL_TEMPLATES[0].label)
         self.celestial_menu = ctk.CTkOptionMenu(
-            sym_card,
+            tpl_row,
             variable=self.celestial_tpl_var,
             values=[t.label for t in CELESTIAL_TEMPLATES],
             height=22,
@@ -1017,7 +1148,23 @@ class LcscToIntLibApp(ctk.CTk):
             font=ctk.CTkFont(family=FONT_UI, size=10),
             command=self._on_celestial_template_selected,
         )
-        self.celestial_menu.grid(row=2, column=0, padx=5, pady=(0, 3), sticky="ew")
+        self.celestial_menu.grid(row=0, column=0, padx=(0, 3), sticky="ew")
+
+        self.btn_browse_all = ctk.CTkButton(
+            tpl_row,
+            text="All…",
+            width=36,
+            height=22,
+            corner_radius=2,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            fg_color=BG_BTN,
+            hover_color=ALTIUM_BLUE,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
+            command=self._open_symbol_compare_dialog,
+        )
+        self.btn_browse_all.grid(row=0, column=1)
 
         self.lbl_pin_safety = ctk.CTkLabel(
             sym_card,
@@ -1029,8 +1176,8 @@ class LcscToIntLibApp(ctk.CTk):
         self.lbl_pin_safety.grid(row=3, column=0, padx=6, pady=(0, 4), sticky="ew")
 
         # 3. Export Section
-        exp_outer, exp_body = self._make_section(parent, "Export")
-        exp_outer.grid(row=2, column=0, padx=8, pady=4, sticky="ew")
+        exp_outer, exp_body = self._make_section(top_pane, "Export")
+        exp_outer.grid(row=2, column=0, padx=8, pady=(4, 4), sticky="ew")
         exp_body.grid_columnconfigure(0, weight=1)
 
         dir_row = ctk.CTkFrame(exp_body, fg_color="transparent")
@@ -1192,9 +1339,9 @@ class LcscToIntLibApp(ctk.CTk):
         )
         self.download_btn.grid(row=2, column=0, padx=8, pady=(0, 7), sticky="ew")
 
-        # 4. Recent Exports + Split 3D/2D Preview Pane (Altium style!)
-        hist_outer, hist_body = self._make_section(parent, "Recent Exports")
-        hist_outer.grid(row=3, column=0, padx=8, pady=(4, 6), sticky="nsew")
+        # 4. Recent Exports + Split 3D/2D Preview Pane (Altium style with draggable slider!)
+        hist_outer, hist_body = self._make_section(bottom_pane, "Recent Exports")
+        hist_outer.grid(row=0, column=0, padx=8, pady=(2, 6), sticky="nsew")
         hist_outer.grid_rowconfigure(1, weight=1)
         hist_body.grid_rowconfigure(0, weight=1)
         hist_body.grid_columnconfigure(0, weight=1)
@@ -1217,11 +1364,23 @@ class LcscToIntLibApp(ctk.CTk):
         )
         self.empty_hist_lbl.pack(pady=18)
 
-        # Vertical split divider bar + Collapsible Altium 3D/2D Footprint Preview Pane
-        self.preview_divider = ctk.CTkFrame(
-            hist_body, fg_color=BORDER_PANEL, width=2, corner_radius=0
+        # Draggable horizontal slider + Collapsible Altium 3D/2D Footprint Preview Pane
+        def _drag_preview_pane(dx: int) -> None:
+            new_w = max(190, min(540, self._preview_pane_width - dx))
+            if new_w != self._preview_pane_width:
+                self._preview_pane_width = new_w
+                self.preview_pane.configure(width=new_w)
+
+        def _save_preview_pane_w() -> None:
+            self.cfg["preview_pane_width"] = self._preview_pane_width
+            _save_config(self.cfg)
+            self.preview_pane._render(hq=True)
+
+        self.preview_divider = self._make_drag_sash(
+            hist_body, on_drag_delta=_drag_preview_pane, on_release=_save_preview_pane_w
         )
         self.preview_pane = AltiumPreviewPane(hist_body, on_hide=self._hide_preview_pane)
+        self.preview_pane.configure(width=self._preview_pane_width)
 
     def _show_preview_pane(self) -> None:
         if not self._preview_visible:
@@ -1264,11 +1423,35 @@ class LcscToIntLibApp(ctk.CTk):
     def _build_integrate_page(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
         parent.grid_rowconfigure(0, weight=1)
-        parent.grid_rowconfigure(2, weight=0)
+
+        # Vertical resizable splitter for Integrate tab panels
+        self.integrate_vpaned = tk.PanedWindow(
+            parent,
+            orient="vertical",
+            bg=BG_WINDOW,
+            sashwidth=6,
+            sashrelief="flat",
+            sashpad=0,
+            bd=0,
+            opaqueresize=True,
+        )
+        self.integrate_vpaned.grid(row=0, column=0, sticky="nsew")
+
+        int_top = ctk.CTkFrame(self.integrate_vpaned, fg_color=BG_WINDOW, corner_radius=0)
+        int_top.grid_columnconfigure(0, weight=1)
+        int_top.grid_rowconfigure(0, weight=1)
+
+        int_mid = ctk.CTkFrame(self.integrate_vpaned, fg_color=BG_WINDOW, corner_radius=0)
+        int_mid.grid_columnconfigure(0, weight=1)
+        int_mid.grid_rowconfigure(0, weight=0)
+        int_mid.grid_rowconfigure(1, weight=1)
+
+        self.integrate_vpaned.add(int_top, minsize=140, stretch="always")
+        self.integrate_vpaned.add(int_mid, minsize=290, stretch="always")
 
         # 1. Source Libraries Selection Section
-        src_outer, src_body = self._make_section(parent, "Source Libraries (.IntLib)")
-        src_outer.grid(row=0, column=0, padx=8, pady=(8, 4), sticky="nsew")
+        src_outer, src_body = self._make_section(int_top, "Source Libraries (.IntLib)")
+        src_outer.grid(row=0, column=0, padx=8, pady=(8, 2), sticky="nsew")
         src_outer.grid_rowconfigure(1, weight=1)
         src_body.grid_rowconfigure(1, weight=1)
         src_body.grid_columnconfigure(0, weight=1)
@@ -1341,8 +1524,8 @@ class LcscToIntLibApp(ctk.CTk):
         self.int_list_scroll.grid_columnconfigure(0, weight=1)
 
         # 2. Integrated Library Output Config
-        out_outer, out_body = self._make_section(parent, "Integrated Library Output")
-        out_outer.grid(row=1, column=0, padx=8, pady=4, sticky="ew")
+        out_outer, out_body = self._make_section(int_mid, "Integrated Library Output")
+        out_outer.grid(row=0, column=0, padx=8, pady=(2, 4), sticky="ew")
         out_body.grid_columnconfigure(0, weight=1)
 
         form = ctk.CTkFrame(out_body, fg_color="transparent")
@@ -1490,8 +1673,10 @@ class LcscToIntLibApp(ctk.CTk):
         self.int_progress_bar.grid(row=1, column=0, columnspan=2, pady=(3, 0), sticky="ew")
 
         # 3. Integration Output Log
-        log_outer, log_body = self._make_section(parent, "Generated Packages")
-        log_outer.grid(row=2, column=0, padx=8, pady=(4, 6), sticky="ew")
+        log_outer, log_body = self._make_section(int_mid, "Generated Packages")
+        log_outer.grid(row=1, column=0, padx=8, pady=(4, 6), sticky="nsew")
+        log_outer.grid_rowconfigure(1, weight=1)
+        log_body.grid_rowconfigure(0, weight=1)
         log_body.grid_columnconfigure(0, weight=1)
 
         self.int_log_scroll = ctk.CTkScrollableFrame(
@@ -1500,7 +1685,7 @@ class LcscToIntLibApp(ctk.CTk):
             fg_color=BG_INPUT,
             corner_radius=0,
         )
-        self.int_log_scroll.grid(row=0, column=0, padx=6, pady=6, sticky="ew")
+        self.int_log_scroll.grid(row=0, column=0, padx=6, pady=6, sticky="nsew")
         self.int_log_scroll.grid_columnconfigure(0, weight=1)
 
         self.empty_int_log = ctk.CTkLabel(
@@ -1999,6 +2184,10 @@ class LcscToIntLibApp(ctk.CTk):
         if seq != self._sym_fetch_seq:
             return
         self.current_celestial_sym = sym
+        if self.current_parsed_sym is not None:
+            self._current_pin_map = resolve_pin_mapping(
+                tpl, self.current_parsed_sym, self.current_parsed_fp, cel_sym=sym
+            )
         if self._symbol_source == "celestial":
             self._render_symbol_preview_card()
 
@@ -2028,6 +2217,8 @@ class LcscToIntLibApp(ctk.CTk):
 
     def _render_symbol_preview_card(self) -> None:
         self._update_pin_safety_badge()
+        pw = max(176, self._sym_card_width - 16)
+        ph = 112
         if self._symbol_source == "celestial":
             sym = self.current_celestial_sym
             tpl = self._selected_celestial_tpl
@@ -2040,12 +2231,13 @@ class LcscToIntLibApp(ctk.CTk):
                 if (self._current_pin_map and self._current_pin_map.severity == "ok")
                 else ((185, 120, 20) if (self._current_pin_map and self._current_pin_map.severity == "warn") else (190, 55, 55))
             )
+            short_lbl = tpl.label if len(tpl.label) <= 22 else (tpl.label[:20] + "…")
             img = render_symbol_preview(
                 sym,
-                220,
-                112,
+                pw,
+                ph,
                 pin_map=pm,
-                badge_text=f"Celestial: {tpl.label}",
+                badge_text=f"Celestial: {short_lbl}",
                 badge_color=badge_col,
             )
         else:
@@ -2055,8 +2247,8 @@ class LcscToIntLibApp(ctk.CTk):
                 return
             img = render_symbol_preview(
                 sym,
-                220,
-                112,
+                pw,
+                ph,
                 badge_text="EasyEDA",
                 badge_color=(72, 72, 78),
             )
@@ -2065,24 +2257,127 @@ class LcscToIntLibApp(ctk.CTk):
         self.sym_preview_label.configure(image=self._sym_preview_ctk, text="")
 
     def _open_symbol_compare_dialog(self) -> None:
-        """Open side-by-side EasyEDA vs Celestial schematic symbol comparison dialog."""
-        if self.current_bundle is None or self.current_easyeda_sym is None:
-            return
-
+        """Open Full Celestial Library Browser (7,800+ symbols) & Side-by-Side Symbol Compare."""
         dlg = ctk.CTkToplevel(self)
-        dlg.title(f"Compare Schematic Symbol — {self.current_bundle.meta.title}")
-        dlg.geometry("760x390")
-        dlg.minsize(700, 360)
+        title_part = self.current_bundle.meta.title if self.current_bundle else "Celestial Altium Library"
+        dlg.title(f"Celestial Library Browser & Compare — {title_part}")
+        dlg.geometry("1020x540")
+        dlg.minsize(820, 440)
         dlg.configure(fg_color=BG_WINDOW)
         dlg.transient(self)
         dlg.grab_set()
         dlg.grid_columnconfigure(0, weight=1)
-        dlg.grid_columnconfigure(1, weight=1)
         dlg.grid_rowconfigure(0, weight=1)
 
-        # Left card: EasyEDA
-        left_card = ctk.CTkFrame(dlg, fg_color=BG_PANEL, corner_radius=2, border_width=1, border_color=BORDER_PANEL)
-        left_card.grid(row=0, column=0, padx=(10, 5), pady=10, sticky="nsew")
+        paned = tk.PanedWindow(
+            dlg,
+            orient="horizontal",
+            bg=BG_WINDOW,
+            sashwidth=6,
+            sashrelief="flat",
+            sashpad=0,
+            bd=0,
+            opaqueresize=True,
+        )
+        paned.grid(row=0, column=0, padx=8, pady=8, sticky="nsew")
+
+        # --- LEFT PANE: Full Celestial Catalog Browser (7,869 symbols) ---
+        browser_card = ctk.CTkFrame(
+            paned, fg_color=BG_PANEL, corner_radius=2, border_width=1, border_color=BORDER_PANEL
+        )
+        browser_card.grid_columnconfigure(0, weight=1)
+        browser_card.grid_rowconfigure(3, weight=1)
+
+        bhdr = ctk.CTkFrame(browser_card, fg_color=BG_HEADER, corner_radius=0, height=24)
+        bhdr.grid(row=0, column=0, sticky="ew", padx=1, pady=(1, 0))
+        bhdr.grid_columnconfigure(0, weight=1)
+        lbl_browser_hdr = ctk.CTkLabel(
+            bhdr,
+            text="CELESTIAL CATALOG (Loading...)",
+            font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+            padx=8,
+        )
+        lbl_browser_hdr.grid(row=0, column=0, sticky="w")
+
+        cat_var = ctk.StringVar(value="All")
+        cat_menu = ctk.CTkOptionMenu(
+            browser_card,
+            variable=cat_var,
+            values=["All"],
+            height=24,
+            corner_radius=2,
+            fg_color=BG_INPUT,
+            button_color=BG_BTN,
+            button_hover_color=BG_BTN_HOVER,
+            dropdown_fg_color=BG_PANEL,
+            dropdown_hover_color=ALTIUM_BLUE,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_UI, size=10),
+        )
+        cat_menu.grid(row=1, column=0, padx=6, pady=(6, 4), sticky="ew")
+
+        filter_row = ctk.CTkFrame(browser_card, fg_color="transparent")
+        filter_row.grid(row=2, column=0, padx=6, pady=(0, 4), sticky="ew")
+        filter_row.grid_columnconfigure(0, weight=1)
+
+        filter_var = ctk.StringVar()
+        filter_entry = ctk.CTkEntry(
+            filter_row,
+            textvariable=filter_var,
+            placeholder_text="Filter (resistor, mosfet, bjt, stm32...)",
+            height=25,
+            corner_radius=2,
+            border_width=1,
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_UI, size=11),
+        )
+        filter_entry.grid(row=0, column=0, padx=(0, 4), sticky="ew")
+
+        btn_refresh_idx = ctk.CTkButton(
+            filter_row,
+            text="↻",
+            width=26,
+            height=25,
+            corner_radius=2,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            fg_color=BG_BTN,
+            hover_color=BG_BTN_HOVER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_UI, size=12, weight="bold"),
+        )
+        btn_refresh_idx.grid(row=0, column=1)
+
+        list_scroll = ctk.CTkScrollableFrame(browser_card, fg_color=BG_INPUT, corner_radius=0)
+        list_scroll.grid(row=3, column=0, padx=6, pady=(0, 4), sticky="nsew")
+        list_scroll.grid_columnconfigure(0, weight=1)
+
+        lbl_list_count = ctk.CTkLabel(
+            browser_card,
+            text="",
+            font=ctk.CTkFont(family=FONT_UI, size=9),
+            text_color=TEXT_MUTED,
+            anchor="w",
+        )
+        lbl_list_count.grid(row=4, column=0, padx=8, pady=(0, 5), sticky="ew")
+
+        # --- RIGHT PANE: Side-by-Side EasyEDA vs Celestial Compare ---
+        compare_wrap = ctk.CTkFrame(paned, fg_color=BG_WINDOW, corner_radius=0)
+        compare_wrap.grid_columnconfigure(0, weight=1)
+        compare_wrap.grid_columnconfigure(1, weight=1)
+        compare_wrap.grid_rowconfigure(0, weight=1)
+
+        paned.add(browser_card, minsize=230, width=285, stretch="never")
+        paned.add(compare_wrap, minsize=520, stretch="always")
+
+        left_card = ctk.CTkFrame(
+            compare_wrap, fg_color=BG_PANEL, corner_radius=2, border_width=1, border_color=BORDER_PANEL
+        )
+        left_card.grid(row=0, column=0, padx=(0, 4), sticky="nsew")
         left_card.grid_columnconfigure(0, weight=1)
         left_card.grid_rowconfigure(1, weight=1)
 
@@ -2097,22 +2392,25 @@ class LcscToIntLibApp(ctk.CTk):
             height=24,
         ).grid(row=0, column=0, sticky="ew", padx=1, pady=(1, 0))
 
-        easy_img = render_symbol_preview(
-            self.current_easyeda_sym,
-            344,
-            246,
-            badge_text="EasyEDA (Native Style)" if self.altium_style_var.get() else "EasyEDA (Raw)",
-            badge_color=(72, 72, 78),
-        )
-        easy_ctk = ctk.CTkImage(light_image=easy_img, dark_image=easy_img, size=easy_img.size)
-        easy_lbl = ctk.CTkLabel(left_card, image=easy_ctk, text="")
-        easy_lbl.grid(row=1, column=0, padx=10, pady=8)
-        dlg._easy_ctk = easy_ctk  # keep reference alive
+        if self.current_easyeda_sym is not None:
+            easy_img = render_symbol_preview(
+                self.current_easyeda_sym,
+                320,
+                280,
+                badge_text="EasyEDA (Native Style)" if self.altium_style_var.get() else "EasyEDA (Raw)",
+                badge_color=(72, 72, 78),
+            )
+            easy_ctk = ctk.CTkImage(light_image=easy_img, dark_image=easy_img, size=easy_img.size)
+            easy_lbl = ctk.CTkLabel(left_card, image=easy_ctk, text="")
+            dlg._easy_ctk = easy_ctk
+        else:
+            easy_lbl = ctk.CTkLabel(left_card, text="No LCSC part loaded yet", text_color=TEXT_MUTED)
+        easy_lbl.grid(row=1, column=0, padx=8, pady=8)
 
         n_pins = len(self.current_parsed_sym.pins) if self.current_parsed_sym else 0
         ctk.CTkLabel(
             left_card,
-            text=f"Original LCSC pinout ({n_pins} pins)",
+            text=f"Original LCSC pinout ({n_pins} pins)" if self.current_parsed_sym else "Load a part to compare",
             font=ctk.CTkFont(family=FONT_UI, size=10),
             text_color=TEXT_SECONDARY,
         ).grid(row=2, column=0, padx=10, pady=(0, 6))
@@ -2130,35 +2428,39 @@ class LcscToIntLibApp(ctk.CTk):
             hover_color=ALTIUM_BLUE_HOVER,
             text_color="#FFFFFF",
             font=ctk.CTkFont(family=FONT_UI, size=11, weight="bold"),
+            state="normal" if self.current_easyeda_sym is not None else "disabled",
             command=pick_easyeda,
         ).grid(row=3, column=0, padx=10, pady=(0, 10), sticky="ew")
 
-        # Right card: Celestial Altium Library
-        right_card = ctk.CTkFrame(dlg, fg_color=BG_PANEL, corner_radius=2, border_width=1, border_color=BORDER_PANEL)
-        right_card.grid(row=0, column=1, padx=(5, 10), pady=10, sticky="nsew")
+        right_card = ctk.CTkFrame(
+            compare_wrap, fg_color=BG_PANEL, corner_radius=2, border_width=1, border_color=BORDER_PANEL
+        )
+        right_card.grid(row=0, column=1, padx=(4, 0), sticky="nsew")
         right_card.grid_columnconfigure(0, weight=1)
         right_card.grid_rowconfigure(1, weight=1)
 
         rhdr = ctk.CTkFrame(right_card, fg_color=BG_HEADER, corner_radius=0, height=24)
         rhdr.grid(row=0, column=0, sticky="ew", padx=1, pady=(1, 0))
-        rhdr.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(
+        rhdr.grid_columnconfigure(0, weight=1)
+        cel_hdr_lbl = ctk.CTkLabel(
             rhdr,
             text="CELESTIAL ALTIUM LIBRARY",
             font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
             text_color=TEXT_SECONDARY,
+            anchor="w",
             padx=10,
-        ).grid(row=0, column=0, sticky="w")
+        )
+        cel_hdr_lbl.grid(row=0, column=0, sticky="ew")
 
-        dlg_tpl_var = ctk.StringVar(value=self.celestial_tpl_var.get())
-        cel_lbl = ctk.CTkLabel(right_card, text="Loading...", text_color=TEXT_MUTED)
-        cel_lbl.grid(row=1, column=0, padx=10, pady=8)
+        cel_lbl = ctk.CTkLabel(right_card, text="Select a symbol from the left browser...", text_color=TEXT_MUTED)
+        cel_lbl.grid(row=1, column=0, padx=8, pady=8)
 
         cel_status_lbl = ctk.CTkLabel(
             right_card,
             text="",
             font=ctk.CTkFont(family=FONT_UI, size=10),
             text_color=TEXT_SECONDARY,
+            wraplength=310,
         )
         cel_status_lbl.grid(row=2, column=0, padx=10, pady=(0, 6))
 
@@ -2174,70 +2476,93 @@ class LcscToIntLibApp(ctk.CTk):
         )
         btn_use_cel.grid(row=3, column=0, padx=10, pady=(0, 10), sticky="ew")
 
-        dlg_state: dict = {"tpl": None, "pm": None, "sym": None}
+        dlg_state: dict = {"tpl": None, "pm": None, "sym": None, "seq": 0, "entries": []}
 
-        def refresh_right(label_name: str) -> None:
-            tpl = TEMPLATES_BY_LABEL.get(label_name) or CELESTIAL_TEMPLATES[0]
-            pm = (
-                resolve_pin_mapping(tpl, self.current_parsed_sym, self.current_parsed_fp)
-                if self.current_parsed_sym is not None
-                else None
-            )
+        def preview_template(tpl: CelestialTemplate) -> None:
+            dlg_state["seq"] += 1
+            my_seq = dlg_state["seq"]
             dlg_state["tpl"] = tpl
-            dlg_state["pm"] = pm
-            if pm:
-                col = STATUS_OK if pm.severity == "ok" else (STATUS_WARN if pm.severity == "warn" else STATUS_ERR)
-                cel_status_lbl.configure(text=pm.summary, text_color=col)
-                btn_use_cel.configure(
-                    state="normal" if pm.ok else "disabled",
-                    fg_color=ALTIUM_BLUE if pm.ok else BG_BTN_DISABLED,
-                    text_color="#FFFFFF" if pm.ok else TEXT_MUTED,
+            cel_hdr_lbl.configure(text=f"CELESTIAL — {tpl.category.upper()}")
+
+            def apply_loaded(sym_obj) -> None:
+                if not dlg.winfo_exists() or my_seq != dlg_state["seq"]:
+                    return
+                pm = (
+                    resolve_pin_mapping(tpl, self.current_parsed_sym, self.current_parsed_fp, cel_sym=sym_obj)
+                    if self.current_parsed_sym is not None
+                    else None
                 )
-            def render_and_apply(sym_obj) -> None:
+                dlg_state["pm"] = pm
+                dlg_state["sym"] = sym_obj
+                part_cnt = int(getattr(sym_obj, "part_count", 1) or 1)
+                part_note = f" ({part_cnt} parts)" if part_cnt > 1 else ""
+                if pm is not None:
+                    col = STATUS_OK if pm.severity == "ok" else (STATUS_WARN if pm.severity == "warn" else STATUS_ERR)
+                    cel_status_lbl.configure(text=f"{pm.summary}{part_note}", text_color=col)
+                    btn_use_cel.configure(
+                        state="normal" if pm.ok else "disabled",
+                        fg_color=ALTIUM_BLUE if pm.ok else BG_BTN_DISABLED,
+                        text_color="#FFFFFF" if pm.ok else TEXT_MUTED,
+                    )
+                else:
+                    cel_status_lbl.configure(
+                        text=f"{len(sym_obj.pins)} pins{part_note}", text_color=TEXT_SECONDARY
+                    )
+                    btn_use_cel.configure(state="disabled", fg_color=BG_BTN_DISABLED, text_color=TEXT_MUTED)
+
+                short_lbl = tpl.label if len(tpl.label) <= 28 else (tpl.label[:26] + "…")
                 im = render_symbol_preview(
                     sym_obj,
-                    344,
-                    246,
+                    320,
+                    280,
                     pin_map=(pm.pin_map if (pm and pm.ok) else None),
-                    badge_text=f"Celestial: {tpl.label}",
-                    badge_color=(0, 122, 204) if (pm and pm.ok) else (190, 55, 55),
+                    badge_text=f"Celestial: {short_lbl}",
+                    badge_color=(0, 122, 204) if (pm is None or pm.ok) else (190, 55, 55),
                 )
-                if not dlg.winfo_exists():
-                    return
-                dlg_state["sym"] = sym_obj
                 cimg = ctk.CTkImage(light_image=im, dark_image=im, size=im.size)
                 dlg._cel_ctk = cimg
                 cel_lbl.configure(image=cimg, text="")
 
-            # Fast path if already cached locally
             cpath = get_celestial_cache_path(tpl)
             if cpath.exists() and cpath.stat().st_size > 256:
                 try:
-                    render_and_apply(load_celestial_symbol(tpl))
+                    apply_loaded(load_celestial_symbol(tpl))
                     return
                 except Exception:
                     pass
 
             cel_lbl.configure(image=None, text=f"Loading {tpl.label}...")
+            cel_status_lbl.configure(text="Fetching from Celestial GitHub...", text_color=ALTIUM_BLUE_HOVER)
 
             def w() -> None:
                 try:
                     s = load_celestial_symbol(tpl)
-                    self.after(0, lambda sym_obj=s: render_and_apply(sym_obj))
+                    self._safe_after(0, lambda sym_obj=s: apply_loaded(sym_obj))
                 except Exception as exc:
                     err_msg = str(exc)
-                    self.after(0, lambda m=err_msg: cel_lbl.configure(image=None, text=f"Error: {m}") if dlg.winfo_exists() else None)
+                    self._safe_after(
+                        0,
+                        lambda m=err_msg: (
+                            cel_lbl.configure(image=None, text=f"Load error:\n{m[:80]}"),
+                            cel_status_lbl.configure(text=m[:80], text_color=STATUS_ERR),
+                        )
+                        if dlg.winfo_exists() and my_seq == dlg_state["seq"]
+                        else None,
+                    )
 
             threading.Thread(target=w, daemon=True).start()
 
         def pick_celestial() -> None:
             tpl = dlg_state["tpl"]
             if tpl is not None:
-                self.celestial_tpl_var.set(tpl.label)
                 self._selected_celestial_tpl = tpl
                 self._current_pin_map = dlg_state["pm"]
                 if dlg_state["sym"] is not None:
                     self.current_celestial_sym = dlg_state["sym"]
+                if tpl.label in TEMPLATES_BY_LABEL:
+                    self.celestial_tpl_var.set(tpl.label)
+                else:
+                    self.celestial_tpl_var.set(tpl.label[:28])
                 self._symbol_source = "celestial"
                 self._refresh_symbol_buttons()
                 self._render_symbol_preview_card()
@@ -2245,24 +2570,88 @@ class LcscToIntLibApp(ctk.CTk):
 
         btn_use_cel.configure(command=pick_celestial)
 
-        ctk.CTkOptionMenu(
-            rhdr,
-            variable=dlg_tpl_var,
-            values=[t.label for t in CELESTIAL_TEMPLATES],
-            width=152,
-            height=20,
-            corner_radius=2,
-            fg_color=BG_INPUT,
-            button_color=BG_BTN,
-            button_hover_color=BG_BTN_HOVER,
-            dropdown_fg_color=BG_PANEL,
-            dropdown_hover_color=ALTIUM_BLUE,
-            text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(family=FONT_UI, size=10),
-            command=refresh_right,
-        ).grid(row=0, column=1, padx=4, pady=2, sticky="e")
+        filter_after_id = {"id": None}
 
-        refresh_right(dlg_tpl_var.get())
+        def render_browser_list() -> None:
+            if not dlg.winfo_exists():
+                return
+            for ch in list_scroll.winfo_children():
+                ch.destroy()
+            entries = dlg_state["entries"]
+            raw_cat = cat_var.get()
+            cat_clean = raw_cat.split(" (", 1)[0] if " (" in raw_cat else raw_cat
+            q = filter_var.get()
+            matches = search_celestial_catalog(entries, query=q, category=cat_clean, limit=80)
+            if not matches:
+                ctk.CTkLabel(
+                    list_scroll, text="No matching symbols", text_color=TEXT_MUTED, font=ctk.CTkFont(family=FONT_UI, size=10)
+                ).pack(pady=16)
+                lbl_list_count.configure(text="0 matches")
+                return
+            for idx, entry in enumerate(matches):
+                bg = BG_PANEL if idx % 2 == 0 else BG_ROW_ALT
+                txt = f" {entry.display_name}" if cat_clean != "All" else f" [{entry.category}] {entry.display_name}"
+                btn = ctk.CTkButton(
+                    list_scroll,
+                    text=txt,
+                    anchor="w",
+                    height=22,
+                    corner_radius=1,
+                    fg_color=bg,
+                    hover_color=ALTIUM_BLUE,
+                    text_color=TEXT_PRIMARY,
+                    font=ctk.CTkFont(family=FONT_UI, size=10),
+                    command=lambda e=entry: preview_template(
+                        make_dynamic_template(e.rel_path, category=e.category, label=e.display_name)
+                    ),
+                )
+                btn.grid(row=idx, column=0, pady=1, sticky="ew")
+            more = "+" if len(matches) >= 80 else ""
+            lbl_list_count.configure(text=f"Showing {len(matches)}{more} of {len(entries):,} symbols")
+
+        def schedule_filter(*_args) -> None:
+            if filter_after_id["id"] is not None:
+                try:
+                    dlg.after_cancel(filter_after_id["id"])
+                except Exception:
+                    pass
+            filter_after_id["id"] = dlg.after(120, render_browser_list)
+
+        cat_menu.configure(command=lambda _v: render_browser_list())
+        filter_var.trace_add("write", schedule_filter)
+
+        def load_catalog_async(force: bool = False) -> None:
+            lbl_browser_hdr.configure(text="CELESTIAL CATALOG (Syncing...)")
+
+            def w() -> None:
+                entries = load_celestial_catalog_index(force_refresh=force)
+                self._catalog_entries = entries
+                cats = get_catalog_categories(entries)
+                cat_vals = [f"All ({len(entries):,})"] + [f"{c} ({n})" for c, n in cats]
+
+                def done() -> None:
+                    if not dlg.winfo_exists():
+                        return
+                    dlg_state["entries"] = entries
+                    lbl_browser_hdr.configure(text=f"CELESTIAL CATALOG ({len(entries):,})")
+                    cat_menu.configure(values=cat_vals)
+                    cur_tpl = self._selected_celestial_tpl or TEMPLATES_BY_LABEL.get(self.celestial_tpl_var.get())
+                    if cur_tpl is not None and not force:
+                        matched_cat = next((cv for cv in cat_vals if cv.startswith(f"{cur_tpl.category} (")), cat_vals[0])
+                        cat_var.set(matched_cat)
+                    else:
+                        cat_var.set(cat_vals[0])
+                    render_browser_list()
+
+                self._safe_after(0, done)
+
+            threading.Thread(target=w, daemon=True).start()
+
+        btn_refresh_idx.configure(command=lambda: load_catalog_async(force=True))
+
+        load_catalog_async(force=False)
+        init_tpl = self._selected_celestial_tpl or TEMPLATES_BY_LABEL.get(self.celestial_tpl_var.get()) or CELESTIAL_TEMPLATES[0]
+        preview_template(init_tpl)
 
     # ------------------------------------------------------------------
     # Search & Fetch
@@ -2556,7 +2945,10 @@ class LcscToIntLibApp(ctk.CTk):
             cel_tpl = self._selected_celestial_tpl or TEMPLATES_BY_LABEL.get(self.celestial_tpl_var.get())
             if cel_tpl is not None and self.current_parsed_sym is not None:
                 cel_map = self._current_pin_map or resolve_pin_mapping(
-                    cel_tpl, self.current_parsed_sym, self.current_parsed_fp
+                    cel_tpl,
+                    self.current_parsed_sym,
+                    self.current_parsed_fp,
+                    cel_sym=self.current_celestial_sym,
                 )
             if cel_tpl is None or cel_map is None or not cel_map.ok:
                 reason = cel_map.summary if cel_map else "Invalid Celestial symbol selection"

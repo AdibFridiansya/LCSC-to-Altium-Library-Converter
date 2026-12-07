@@ -400,7 +400,7 @@ def _build_schlib(
         original_name=symbol_display_name,
     )
     if parsed.part_count > 1:
-        symbol.part_count = parsed.part_count
+        symbol.set_part_count(parsed.part_count)
 
     # 1. Rectangles (drawn first as background)
     for r in parsed.rects:
@@ -678,9 +678,22 @@ def _build_celestial_schlib(
         original_name=symbol_display_name,
     )
 
-    # 1. Clone all graphic primitives (1:1 exact mils, colors, fills, line widths)
+    # Preserve multi-part count if Celestial symbol has multiple parts (e.g. Dual MOSFET / OpAmp)
+    src_part_ids = {int(getattr(p, "owner_part_id", 1) or 1) for p in src_sym.pins}
+    src_part_count = max([int(getattr(src_sym, "part_count", 1) or 1)] + list(src_part_ids))
+    if src_part_count > 1:
+        symbol.set_part_count(src_part_count)
+
+    def _keep_obj(obj) -> bool:
+        return int(getattr(obj, "owner_part_display_mode", 0) or 0) == 0
+
+    def _part_id(obj) -> int:
+        pid = int(getattr(obj, "owner_part_id", 1) or 1)
+        return max(1, min(pid, src_part_count))
+
+    # 1. Clone all graphic primitives (1:1 exact mils, colors, fills, line widths, multi-part IDs)
     for r in src_sym.rectangles:
-        if getattr(r, "owner_part_id", 1) not in (0, 1):
+        if not _keep_obj(r):
             continue
         symbol.add_rectangle(
             int(round(r.location_mils.x_mils)),
@@ -691,10 +704,11 @@ def _build_celestial_schlib(
             area_color=r.area_color,
             line_width=r.line_width or LineWidth.SMALL,
             is_solid=bool(getattr(r, "is_solid", False)),
+            owner_part_id=_part_id(r),
         )
 
     for pg in src_sym.polygons:
-        if getattr(pg, "owner_part_id", 1) not in (0, 1):
+        if not _keep_obj(pg):
             continue
         verts = [(int(round(pt.x_mils)), int(round(pt.y_mils))) for pt in pg.points_mils]
         if len(verts) >= 3:
@@ -704,10 +718,11 @@ def _build_celestial_schlib(
                 area_color=pg.area_color,
                 line_width=pg.line_width or LineWidth.SMALL,
                 is_solid=bool(getattr(pg, "is_solid", True)),
+                owner_part_id=_part_id(pg),
             )
 
     for pl in src_sym.polylines:
-        if getattr(pl, "owner_part_id", 1) not in (0, 1):
+        if not _keep_obj(pl):
             continue
         verts = [(int(round(pt.x_mils)), int(round(pt.y_mils))) for pt in pl.points_mils]
         if len(verts) >= 2:
@@ -715,10 +730,11 @@ def _build_celestial_schlib(
                 verts,
                 color=pl.color,
                 line_width=pl.line_width or LineWidth.SMALL,
+                owner_part_id=_part_id(pl),
             )
 
     for ln in src_sym.lines:
-        if getattr(ln, "owner_part_id", 1) not in (0, 1):
+        if not _keep_obj(ln):
             continue
         symbol.add_line(
             int(round(ln.location_mils.x_mils)),
@@ -727,10 +743,11 @@ def _build_celestial_schlib(
             int(round(ln.corner_mils.y_mils)),
             color=ln.color,
             line_width=ln.line_width or LineWidth.SMALL,
+            owner_part_id=_part_id(ln),
         )
 
     for a in src_sym.arcs:
-        if getattr(a, "owner_part_id", 1) not in (0, 1):
+        if not _keep_obj(a):
             continue
         symbol.add_arc(
             int(round(a.location_mils.x_mils)),
@@ -740,10 +757,28 @@ def _build_celestial_schlib(
             end_angle=float(a.end_angle),
             color=a.color,
             line_width=a.line_width or LineWidth.SMALL,
+            owner_part_id=_part_id(a),
+        )
+
+    for ea in getattr(src_sym, "elliptical_arcs", []):
+        if not _keep_obj(ea):
+            continue
+        rx = max(1, int(round(ea.radius_mils)))
+        ry = max(1, int(round(getattr(ea, "secondary_radius_mils", None) or ea.radius_mils)))
+        symbol.add_elliptical_arc(
+            int(round(ea.location_mils.x_mils)),
+            int(round(ea.location_mils.y_mils)),
+            rx,
+            ry,
+            start_angle=float(ea.start_angle),
+            end_angle=float(ea.end_angle),
+            color=ea.color,
+            line_width=ea.line_width or LineWidth.SMALL,
+            owner_part_id=_part_id(ea),
         )
 
     for e in src_sym.ellipses:
-        if getattr(e, "owner_part_id", 1) not in (0, 1):
+        if not _keep_obj(e):
             continue
         rx = max(1, int(round(e.radius_mils)))
         ry = max(1, int(round(e.secondary_radius_mils or e.radius_mils)))
@@ -756,10 +791,11 @@ def _build_celestial_schlib(
             area_color=e.area_color,
             line_width=e.line_width or LineWidth.SMALL,
             is_solid=bool(getattr(e, "is_solid", False)),
+            owner_part_id=_part_id(e),
         )
 
     for bz in src_sym.beziers:
-        if getattr(bz, "owner_part_id", 1) not in (0, 1):
+        if not _keep_obj(bz):
             continue
         verts = [(int(round(pt.x_mils)), int(round(pt.y_mils))) for pt in bz.points_mils]
         if len(verts) >= 4:
@@ -767,10 +803,11 @@ def _build_celestial_schlib(
                 verts,
                 color=bz.color,
                 line_width=bz.line_width or LineWidth.SMALL,
+                owner_part_id=_part_id(bz),
             )
 
     for lb in src_sym.labels:
-        if getattr(lb, "owner_part_id", 1) not in (0, 1) or getattr(lb, "is_hidden", False):
+        if not _keep_obj(lb) or getattr(lb, "is_hidden", False):
             continue
         clean_t = _sanitize_cp1252(lb.text, max_len=120)
         if clean_t:
@@ -779,6 +816,7 @@ def _build_celestial_schlib(
                 int(round(lb.location_mils.x_mils)),
                 int(round(lb.location_mils.y_mils)),
                 color=lb.color,
+                owner_part_id=_part_id(lb),
             )
 
     # 2. Clone pins with SAFE REMAPPED designators matching the LCSC footprint pads!
@@ -789,13 +827,13 @@ def _build_celestial_schlib(
         3: Rotation90.DEG_270,
     }
     for src_pin in src_sym.pins:
-        if getattr(src_pin, "owner_part_id", 1) not in (0, 1):
+        if not _keep_obj(src_pin):
             continue
         orig_des = str(src_pin.designator or "").strip()
         mapped_des = _sanitize_cp1252(pin_mapping.pin_map.get(orig_des, orig_des), max_len=32) or "1"
 
         orig_name = str(src_pin.name or "").strip()
-        # Keep semantic names (G, D, S, B, C, E); for numeric passive pins, mirror mapped designator
+        # Keep semantic names (G, D, S, B, C, E, VIN, GND, etc.); for numeric passive pins, mirror mapped designator
         if orig_name and not orig_name.isdigit() and orig_name != orig_des:
             pin_name = _sanitize_cp1252(orig_name, max_len=64)
         else:
@@ -816,7 +854,7 @@ def _build_celestial_schlib(
             hidden=bool(getattr(src_pin, "is_hidden", False)),
             name_visible=bool(getattr(src_pin, "show_name", False)),
             designator_visible=bool(getattr(src_pin, "show_designator", False)),
-            owner_part_id=1,
+            owner_part_id=_part_id(src_pin),
         )
         symbol.add_pin(sch_pin)
 
