@@ -156,6 +156,8 @@ def _sanitize_schlib_for_intlib(schlib: AltiumSchLib) -> None:
         if getattr(sym, "designators", None):
             sym_prefix = _clean_cp1252(str(sym.designators[0].text or ""))
         sym_category = ""
+        sym_mpn = ""
+        sym_mfr = ""
         cur_val_text = ""
         if sym.raw_records:
             for r in sym.raw_records:
@@ -168,6 +170,10 @@ def _sanitize_schlib_for_intlib(schlib: AltiumSchLib) -> None:
                     rn = str(r.get("Name", "")).casefold()
                     if rn == "category" and not sym_category:
                         sym_category = _clean_cp1252(str(r.get("Text", "")))
+                    elif rn in ("manufacturer part number", "manufacturer part number 1") and not sym_mpn:
+                        sym_mpn = _clean_cp1252(str(r.get("Text", "")))
+                    elif rn in ("manufacturer", "manufacturer 1") and not sym_mfr:
+                        sym_mfr = _clean_cp1252(str(r.get("Text", "")))
                     elif rn == "value" and not cur_val_text:
                         cur_val_text = _clean_cp1252(str(r.get("Text", "")))
         for p in sym.parameters:
@@ -176,6 +182,10 @@ def _sanitize_schlib_for_intlib(schlib: AltiumSchLib) -> None:
             rn = str(p.name or "").casefold()
             if rn == "category" and not sym_category:
                 sym_category = _clean_cp1252(str(p.text or ""))
+            elif rn in ("manufacturer part number", "manufacturer part number 1") and not sym_mpn:
+                sym_mpn = _clean_cp1252(str(p.text or ""))
+            elif rn in ("manufacturer", "manufacturer 1") and not sym_mfr:
+                sym_mfr = _clean_cp1252(str(p.text or ""))
             elif rn == "value" and not cur_val_text:
                 cur_val_text = _clean_cp1252(str(p.text or ""))
 
@@ -184,6 +194,8 @@ def _sanitize_schlib_for_intlib(schlib: AltiumSchLib) -> None:
                 description=clean_desc,
                 category=sym_category,
                 title=sym_title,
+                mpn=sym_mpn,
+                manufacturer=sym_mfr,
                 prefix=sym_prefix,
                 fallback=cur_val_text or sym_title,
             )

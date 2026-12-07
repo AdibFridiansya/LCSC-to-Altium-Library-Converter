@@ -174,16 +174,39 @@ def _norm_num(num_str: str) -> str:
     return num_str or "0"
 
 
+def _strip_manufacturer_prefix(text: str, manufacturer: str) -> str:
+    """Strip leading manufacturer brand from a component title, e.g. 'HI-LINK HLK-20M05' -> 'HLK-20M05'."""
+    s = _sanitize_cp1252(text)
+    mfr = _sanitize_cp1252(manufacturer)
+    if not s or not mfr:
+        return s
+    # Strip exact manufacturer prefix (case-insensitive) followed by whitespace/separator
+    if s.casefold().startswith(mfr.casefold()):
+        rest = s[len(mfr):].lstrip(" -_/")
+        if rest:
+            return rest
+    # Also handle short brand token (first word of manufacturer, e.g. 'GOODWORK', 'MICROCHIP')
+    first_tok = mfr.split()[0] if mfr.split() else ""
+    if len(first_tok) >= 2 and s.casefold().startswith(first_tok.casefold()):
+        after = s[len(first_tok):]
+        if after and after[0] in (" ", "-", "_"):
+            rest = after.lstrip(" -_/")
+            if rest:
+                return rest
+    return s
+
+
 def extract_component_value(
     *,
     description: str = "",
     category: str = "",
     title: str = "",
     mpn: str = "",
+    manufacturer: str = "",
     prefix: str = "",
     fallback: str = "",
 ) -> str:
-    """Extract clean '<Number> <Unit>' Value for passives/fuses/crystals, else keep part name.
+    """Extract clean '<Number> <Unit>' Value for passives/fuses/crystals, else clean MPN (no brand).
 
     Examples:
         '100nF ±10% 310V Safety Capacitor' -> '100 nF'
@@ -192,9 +215,11 @@ def extract_component_value(
         '4.7kΩ ±1% 0603 Chip Resistor'     -> '4.7 kOhms'
         '12uH 2.5A Power Inductor'         -> '12 uH'
         '2A Ceramic Tube Fuse'             -> '2 A'
-        'HI-LINK HLK-20M05'                -> 'HI-LINK HLK-20M05'
+        'HI-LINK HLK-20M05'                -> 'HLK-20M05'
+        'AOS AO3400A'                      -> 'AO3400A'
     """
-    fb = _sanitize_cp1252(fallback or title or mpn)
+    clean_mpn = _strip_manufacturer_prefix(mpn, manufacturer) if mpn else ""
+    fb = clean_mpn or _strip_manufacturer_prefix(fallback or title, manufacturer) or _sanitize_cp1252(fallback or title)
     desc = str(description or "")
     cat = str(category or "")
     pfx = (prefix or "").strip().upper().rstrip("?")
@@ -740,6 +765,7 @@ def _attach_symbol_metadata(
         category=meta.category,
         title=symbol_display_name,
         mpn=clean_mpn,
+        manufacturer=clean_mfr,
         prefix=prefix_clean,
         fallback=symbol_display_name,
     )
