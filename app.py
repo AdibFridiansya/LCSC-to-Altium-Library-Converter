@@ -487,8 +487,8 @@ class LcscToIntLibApp(ctk.CTk):
         self._active_http_session: requests.Session | None = None
         self._is_fetching = False
         self._closing = False
-        self._preview_pane_width = max(200, min(540, int(self.cfg.get("preview_pane_width", 295))))
-        self._sym_card_width = max(232, min(440, int(self.cfg.get("sym_card_width", 248))))
+        self._preview_pane_width = max(190, min(540, int(self.cfg.get("preview_pane_width", 295))))
+        self._sym_card_width = max(224, min(420, int(self.cfg.get("sym_card_width", 244))))
         self._sym_resize_after_id: str | None = None
         self._catalog_entries: list[CelestialCatalogEntry] | None = None
         self.is_busy = False
@@ -622,60 +622,111 @@ class LcscToIntLibApp(ctk.CTk):
         self,
         parent: ctk.CTkBaseClass,
         *,
-        on_drag_start,
-        on_drag_total,
-        on_release=None,
+        get_width,
+        get_bounds,
+        on_commit,
     ) -> tk.Frame:
-        """Create a smooth, 60fps-coalesced draggable vertical sash bar (horizontal slider)."""
-        sash = tk.Frame(parent, bg=BORDER_PANEL, width=5, cursor="sb_h_double_arrow")
-        state: dict = {"x0": 0, "pending_dx": 0, "after_id": None, "dragging": False}
+        """Altium-style draggable vertical splitter with zero-jitter ghost guide bar.
 
-        def flush_drag() -> None:
-            state["after_id"] = None
-            if state["dragging"]:
-                on_drag_total(state["pending_dx"])
+        Instead of re-rendering heavy CustomTkinter canvases on every drag pixel (which
+        causes visual tearing), tracks cursor motion at 120 FPS using a crisp Altium-blue
+        ghost bar and commits the clamped layout cleanly on mouse release.
+        """
+        sash = tk.Frame(parent, bg=BG_PANEL, width=5, cursor="sb_h_double_arrow")
+        # Crisp 1px inner grip hairline centered inside the 5px hit target
+        hairline = tk.Frame(sash, bg=BORDER_PANEL, width=1, cursor="sb_h_double_arrow")
+        hairline.place(relx=0.5, rely=0.05, relheight=0.90, anchor="n")
+
+        state: dict = {
+            "dragging": False,
+            "x_press": 0,
+            "start_w": 0,
+            "min_w": 220,
+            "max_w": 420,
+            "target_w": 244,
+            "base_sash_x": 0,
+            "ghost": None,
+        }
+
+        def set_highlight(active: bool, dragging: bool = False) -> None:
+            if dragging:
+                sash.configure(bg="#2B4B66")
+                hairline.configure(bg=ALTIUM_BLUE_HOVER, width=2)
+            elif active:
+                sash.configure(bg="#263B4D")
+                hairline.configure(bg=ALTIUM_BLUE, width=2)
+            else:
+                sash.configure(bg=BG_PANEL)
+                hairline.configure(bg=BORDER_PANEL, width=1)
 
         def on_enter(_e) -> None:
             if not state["dragging"]:
-                sash.configure(bg=ALTIUM_BLUE)
+                set_highlight(True)
 
         def on_leave(_e) -> None:
             if not state["dragging"]:
-                sash.configure(bg=BORDER_PANEL)
+                set_highlight(False)
 
         def on_press(e) -> None:
-            state["x0"] = e.x_root
-            state["pending_dx"] = 0
-            state["dragging"] = True
-            sash.configure(bg=ALTIUM_BLUE_HOVER)
-            on_drag_start()
+            min_w, max_w = get_bounds()
+            start_w = int(get_width())
+            state.update(
+                dragging=True,
+                x_press=e.x_root,
+                start_w=start_w,
+                min_w=min_w,
+                max_w=max(min_w, max_w),
+                target_w=max(min_w, min(max_w, start_w)),
+                base_sash_x=sash.winfo_x(),
+            )
+            set_highlight(True, dragging=True)
+
+            # Create crisp 3px Altium-blue floating guide bar over parent
+            ghost = tk.Frame(parent, bg=ALTIUM_BLUE_HOVER, width=3)
+            ghost_h = max(40, sash.winfo_height())
+            ghost_y = sash.winfo_y()
+            ghost.place(x=state["base_sash_x"] + 1, y=ghost_y, width=3, height=ghost_h)
+            ghost.lift()
+            state["ghost"] = ghost
 
         def on_motion(e) -> None:
             if not state["dragging"]:
                 return
-            state["pending_dx"] = e.x_root - state["x0"]
-            if state["after_id"] is None:
-                state["after_id"] = self.after(16, flush_drag)
+            dx = e.x_root - state["x_press"]
+            # Dragging left (dx < 0) widens the right panel; clamp within [min_w, max_w]
+            raw_w = state["start_w"] - dx
+            clamped_w = max(state["min_w"], min(state["max_w"], raw_w))
+            state["target_w"] = clamped_w
+            clamped_dx = state["start_w"] - clamped_w
+            ghost = state.get("ghost")
+            if ghost is not None:
+                ghost.place(
+                    x=state["base_sash_x"] + clamped_dx + 1,
+                    y=sash.winfo_y(),
+                    width=3,
+                    height=max(40, sash.winfo_height()),
+                )
+                ghost.lift()
 
         def on_up(_e) -> None:
-            if state["after_id"] is not None:
+            if not state["dragging"]:
+                return
+            state["dragging"] = False
+            ghost = state.pop("ghost", None)
+            if ghost is not None:
                 try:
-                    self.after_cancel(state["after_id"])
+                    ghost.destroy()
                 except Exception:
                     pass
-                state["after_id"] = None
-            if state["dragging"]:
-                on_drag_total(state["pending_dx"])
-                state["dragging"] = False
-            sash.configure(bg=BORDER_PANEL)
-            if on_release:
-                on_release()
+            set_highlight(False)
+            on_commit(int(state["target_w"]))
 
-        sash.bind("<Enter>", on_enter)
-        sash.bind("<Leave>", on_leave)
-        sash.bind("<ButtonPress-1>", on_press)
-        sash.bind("<B1-Motion>", on_motion)
-        sash.bind("<ButtonRelease-1>", on_up)
+        for w in (sash, hairline):
+            w.bind("<Enter>", on_enter)
+            w.bind("<Leave>", on_leave)
+            w.bind("<ButtonPress-1>", on_press)
+            w.bind("<B1-Motion>", on_motion)
+            w.bind("<ButtonRelease-1>", on_up)
         return sash
 
     # ------------------------------------------------------------------
@@ -911,15 +962,15 @@ class LcscToIntLibApp(ctk.CTk):
         self.hits_frame.grid_columnconfigure(0, weight=1)
 
         # Vertical resizable splitter (Component Properties + Export  ↕  Recent Exports & 3D Preview)
-        # opaqueresize=False prevents CustomTkinter canvas ghosting/flicker during drag on Windows
         self.search_vpaned = tk.PanedWindow(
             parent,
             orient="vertical",
             bg=BG_WINDOW,
-            sashwidth=6,
+            sashwidth=5,
             sashrelief="flat",
             sashpad=0,
             bd=0,
+            sashcursor="sb_v_double_arrow",
             opaqueresize=False,
         )
         self.search_vpaned.grid(row=1, column=0, sticky="nsew")
@@ -1053,43 +1104,61 @@ class LcscToIntLibApp(ctk.CTk):
                 text="—",
                 anchor="w",
                 justify="left",
-                wraplength=390,
+                wraplength=360,
                 font=ctk.CTkFont(family=FONT_UI, size=11),
                 text_color=TEXT_PRIMARY,
             )
             val_lbl.grid(row=row_i, column=1, pady=1, sticky="ew")
             self._prop_labels[key] = val_lbl
 
-        # Draggable horizontal slider between Component Properties and Symbol Preview Card
-        sym_drag_base = {"w": self._sym_card_width}
+        # Dynamically adapt description wraplength when slider/window resizes so buttons never clip
+        self._props_wrap_after_id: str | None = None
 
-        def _start_sym_card_drag() -> None:
-            sym_drag_base["w"] = self._sym_card_width
+        def _on_props_configure(e) -> None:
+            if e.width < 120:
+                return
+            if self._props_wrap_after_id is not None:
+                try:
+                    self.after_cancel(self._props_wrap_after_id)
+                except Exception:
+                    pass
+            target_wrap = max(140, e.width - 118)
+            self._props_wrap_after_id = self.after(
+                30,
+                lambda tw=target_wrap: [
+                    lbl.configure(wraplength=tw) for lbl in self._prop_labels.values()
+                ],
+            )
 
-        def _drag_sym_card(total_dx: int) -> None:
-            new_w = max(232, min(440, sym_drag_base["w"] - total_dx))
-            if new_w != self._sym_card_width:
-                self._sym_card_width = new_w
-                self.sym_card.configure(width=new_w)
-                if self._sym_resize_after_id is not None:
-                    try:
-                        self.after_cancel(self._sym_resize_after_id)
-                    except Exception:
-                        pass
-                self._sym_resize_after_id = self.after(90, self._render_symbol_preview_card)
+        props.bind("<Configure>", _on_props_configure)
 
-        def _save_sym_card_w() -> None:
-            self.cfg["sym_card_width"] = self._sym_card_width
+        # Draggable Altium-style horizontal slider between Component Properties and Symbol Preview Card
+        def _sym_card_bounds() -> tuple[int, int]:
+            total_w = comp_body.winfo_width()
+            max_w = max(224, min(420, total_w - 490)) if total_w > 200 else 360
+            return (224, max_w)
+
+        def _commit_sym_card_w(new_w: int) -> None:
+            min_w, max_w = _sym_card_bounds()
+            new_w = max(min_w, min(max_w, new_w))
+            self._sym_card_width = new_w
+            self.sym_card.configure(width=new_w)
+            self.sym_preview_box.configure(width=max(190, new_w - 10))
+            self.cfg["sym_card_width"] = new_w
             _save_config(self.cfg)
+            self.update_idletasks()
             self._render_symbol_preview_card()
 
         self.sym_sash = self._make_drag_sash(
             comp_body,
-            on_drag_start=_start_sym_card_drag,
-            on_drag_total=_drag_sym_card,
-            on_release=_save_sym_card_w,
+            get_width=lambda: self._sym_card_width,
+            get_bounds=_sym_card_bounds,
+            on_commit=_commit_sym_card_w,
         )
         self.sym_sash.grid(row=0, column=2, padx=(0, 4), pady=8, sticky="ns")
+
+        # Clamp initial loaded width safely
+        self._sym_card_width = max(224, min(420, self._sym_card_width))
 
         # Right-hand Schematic Symbol Preview & Source Selector Card (EasyEDA vs Celestial)
         self.sym_card = ctk.CTkFrame(
@@ -1158,6 +1227,7 @@ class LcscToIntLibApp(ctk.CTk):
 
         self.sym_preview_box = ctk.CTkFrame(
             sym_card,
+            width=max(210, self._sym_card_width - 10),
             height=116,
             corner_radius=2,
             fg_color="#FAF9F0",
@@ -1413,28 +1483,27 @@ class LcscToIntLibApp(ctk.CTk):
         )
         self.empty_hist_lbl.pack(pady=18)
 
-        # Draggable horizontal slider + Collapsible Altium 3D/2D Footprint Preview Pane
-        preview_drag_base = {"w": self._preview_pane_width}
+        # Draggable Altium-style horizontal slider + Collapsible 3D/2D Footprint Preview Pane
+        def _preview_pane_bounds() -> tuple[int, int]:
+            total_w = hist_body.winfo_width()
+            max_w = max(210, min(560, total_w - 280)) if total_w > 300 else 540
+            return (190, max_w)
 
-        def _start_preview_drag() -> None:
-            preview_drag_base["w"] = self._preview_pane_width
-
-        def _drag_preview_pane(total_dx: int) -> None:
-            new_w = max(200, min(540, preview_drag_base["w"] - total_dx))
-            if new_w != self._preview_pane_width:
-                self._preview_pane_width = new_w
-                self.preview_pane.configure(width=new_w)
-
-        def _save_preview_pane_w() -> None:
-            self.cfg["preview_pane_width"] = self._preview_pane_width
+        def _commit_preview_pane_w(new_w: int) -> None:
+            min_w, max_w = _preview_pane_bounds()
+            new_w = max(min_w, min(max_w, new_w))
+            self._preview_pane_width = new_w
+            self.preview_pane.configure(width=new_w)
+            self.cfg["preview_pane_width"] = new_w
             _save_config(self.cfg)
+            self.update_idletasks()
             self.preview_pane._render(hq=True)
 
         self.preview_divider = self._make_drag_sash(
             hist_body,
-            on_drag_start=_start_preview_drag,
-            on_drag_total=_drag_preview_pane,
-            on_release=_save_preview_pane_w,
+            get_width=lambda: self._preview_pane_width,
+            get_bounds=_preview_pane_bounds,
+            on_commit=_commit_preview_pane_w,
         )
         self.preview_pane = AltiumPreviewPane(hist_body, on_hide=self._hide_preview_pane)
         self.preview_pane.configure(width=self._preview_pane_width)
@@ -1486,10 +1555,11 @@ class LcscToIntLibApp(ctk.CTk):
             parent,
             orient="vertical",
             bg=BG_WINDOW,
-            sashwidth=6,
+            sashwidth=5,
             sashrelief="flat",
             sashpad=0,
             bd=0,
+            sashcursor="sb_v_double_arrow",
             opaqueresize=False,
         )
         self.integrate_vpaned.grid(row=0, column=0, sticky="nsew")
@@ -2330,10 +2400,11 @@ class LcscToIntLibApp(ctk.CTk):
             dlg,
             orient="horizontal",
             bg=BG_WINDOW,
-            sashwidth=6,
+            sashwidth=5,
             sashrelief="flat",
             sashpad=0,
             bd=0,
+            sashcursor="sb_h_double_arrow",
             opaqueresize=False,
         )
         paned.grid(row=0, column=0, padx=8, pady=8, sticky="nsew")
