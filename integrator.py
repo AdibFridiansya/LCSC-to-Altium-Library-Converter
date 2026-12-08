@@ -10,7 +10,7 @@ from pathlib import Path
 
 from altium_monkey import AltiumIntLib, AltiumPcbLib, AltiumSchLib
 
-from altium_builder import extract_component_value
+from altium_builder import extract_component_value, safe_install_file
 
 
 @dataclass
@@ -362,49 +362,58 @@ def integrate_intlibs(
         if not extracted_schlibs:
             raise RuntimeError("No schematic libraries could be extracted from the selected .IntLib files.")
 
-        # 1. Merge all SchLib files into one unified <CustomName>.SchLib
+        # 1. Merge all SchLib files into staged <CustomName>.SchLib
         _emit(0.58, f"[2/4] Merging {len(extracted_schlibs)} SchLib source(s) -> {schlib_out.name}")
+        staged_sch = tmp_root / f"{lib_name}.SchLib"
+        staged_pcb = tmp_root / f"{lib_name}.PcbLib"
+        staged_libpkg = tmp_root / f"{lib_name}.LibPkg"
+        staged_intlib = tmp_root / f"{lib_name}.IntLib"
+
         if len(extracted_schlibs) == 1:
             merged_sch = AltiumSchLib(extracted_schlibs[0])
             _sanitize_schlib_for_intlib(merged_sch)
-            merged_sch.save(schlib_out)
+            merged_sch.save(staged_sch)
         else:
             merged_sch = AltiumSchLib.merge(
                 extracted_schlibs,
-                schlib_out,
+                staged_sch,
                 handle_conflicts="rename",
                 verbose=False,
             )
             _sanitize_schlib_for_intlib(merged_sch)
-            merged_sch.save(schlib_out)
+            merged_sch.save(staged_sch)
 
-        # 2. Combine all PcbLib files (including embedded 3D STEP models!) into <CustomName>.PcbLib
+        # 2. Combine all PcbLib files (including embedded 3D STEP models!) into staged <CustomName>.PcbLib
         _emit(0.75, f"[3/4] Combining {len(extracted_pcblibs)} PcbLib + 3D STEP -> {pcblib_out.name}")
         if extracted_pcblibs:
             merged_pcb = AltiumPcbLib.combine(extracted_pcblibs, verbose=False)
             _sanitize_pcblib_for_intlib(merged_pcb)
-            merged_pcb.save(pcblib_out)
+            merged_pcb.save(staged_pcb)
             fp_count = len(merged_pcb.footprints)
             model_count = len(merged_pcb.embedded_model_summaries())
         else:
             merged_pcb = AltiumPcbLib()
-            merged_pcb.save(pcblib_out)
+            merged_pcb.save(staged_pcb)
             fp_count = 0
             model_count = 0
 
-        # 3. Write <CustomName>.LibPkg referencing the merged SchLib & PcbLib
+        # 3. Compile unified <CustomName>.IntLib inside temp dir (never leaves .tmp junk in output folder!)
         _emit(0.86, f"[4/4] Writing {libpkg_out.name} & compiling {intlib_out.name}...")
-        _write_libpkg(libpkg_out, schlib_out.name, pcblib_out.name)
-
-        # 4. Compile unified <CustomName>.IntLib
         build_res = AltiumIntLib.create_from_libraries(
-            intlib_out,
-            schlib_paths=[schlib_out],
-            pcblib_paths=[pcblib_out] if fp_count > 0 else (),
+            staged_intlib,
+            schlib_paths=[staged_sch],
+            pcblib_paths=[staged_pcb] if fp_count > 0 else (),
             overwrite=True,
         )
         for w in build_res.warnings:
             warnings.append(f"{w.subject}: {w.message}")
+
+        # 4. Install outputs resiliently (beats Altium file locks via in-place overwrite / rename-aside / _v2 fallback)
+        schlib_out = safe_install_file(staged_sch, schlib_out, warnings_out=warnings)
+        pcblib_out = safe_install_file(staged_pcb, pcblib_out, warnings_out=warnings)
+        _write_libpkg(staged_libpkg, schlib_out.name, pcblib_out.name)
+        libpkg_out = safe_install_file(staged_libpkg, libpkg_out, warnings_out=warnings)
+        intlib_out = safe_install_file(staged_intlib, intlib_out, warnings_out=warnings)
 
     _emit(
         1.0,

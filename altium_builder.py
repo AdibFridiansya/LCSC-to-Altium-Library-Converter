@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -144,6 +146,90 @@ def _sanitize_filename(raw: str, fallback: str) -> str:
 
 def suggested_intlib_filename(title: str, fallback_lcsc: str) -> str:
     return f"{_sanitize_filename(title, fallback_lcsc)}.IntLib"
+
+
+def safe_install_file(
+    staged_src: Path,
+    target_dst: Path,
+    *,
+    warnings_out: list[str] | None = None,
+) -> Path:
+    """Install a newly built file to ``target_dst`` resiliently even if Altium locks it.
+
+    Tries 4 escalating Windows-safe strategies:
+      1. Direct write / atomic replace (when unlocked).
+      2. Rename locked target aside to a hidden ``.old_*.old`` file (works with FILE_SHARE_DELETE)
+         and write fresh file to the exact original name.
+      3. In-place binary overwrite (works with FILE_SHARE_WRITE) keeping the exact original name.
+      4. Auto-versioned fallback (``<stem>_v2<ext>``, ``_v3``...) ONLY if Windows holds an
+         exclusive kernel lock that forbids both write and rename — so the user never hits
+         a crash or loses output.
+    Also silently cleans up any stale ``.old_*.old`` or ``.*.tmp`` files left from earlier runs.
+    """
+    target_dst.parent.mkdir(parents=True, exist_ok=True)
+    data = staged_src.read_bytes()
+
+    # Best-effort sweep of stale hidden .old / .tmp artifacts from previous locked runs
+    for pattern in (".old_*.old", f".{target_dst.name}.*.tmp"):
+        for stale in target_dst.parent.glob(pattern):
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    # Stage 1: If target does not exist, or can be replaced via same-drive temp file
+    if not target_dst.exists():
+        target_dst.write_bytes(data)
+        return target_dst
+
+    tmp_same_dir = target_dst.parent / f".{target_dst.name}.{os.getpid()}_{int(time.time() * 1000) % 100000}.tmp"
+    try:
+        tmp_same_dir.write_bytes(data)
+        os.replace(tmp_same_dir, target_dst)
+        return target_dst
+    except OSError:
+        try:
+            tmp_same_dir.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    # Stage 2: In-place binary overwrite (succeeds when Altium opened with FILE_SHARE_WRITE)
+    try:
+        with open(target_dst, "r+b") as fh:
+            fh.seek(0)
+            fh.write(data)
+            fh.truncate()
+        return target_dst
+    except OSError:
+        pass
+
+    # Stage 3: Rename locked file aside (succeeds when Altium opened with FILE_SHARE_DELETE)
+    trash = target_dst.parent / f".old_{target_dst.stem}_{int(time.time())}{target_dst.suffix}.old"
+    try:
+        target_dst.rename(trash)
+        try:
+            target_dst.write_bytes(data)
+            return target_dst
+        except OSError:
+            # Roll back rename if writing new file failed
+            try:
+                trash.rename(target_dst)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+    # Stage 4: Exclusive Windows kernel lock — save cleanly as _v2 / _v3 instead of failing!
+    for ver in range(2, 100):
+        alt = target_dst.with_name(f"{target_dst.stem}_v{ver}{target_dst.suffix}")
+        if not alt.exists():
+            alt.write_bytes(data)
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"'{target_dst.name}' is locked by Altium — saved as '{alt.name}'."
+                )
+            return alt
+    raise PermissionError(f"'{target_dst.name}' is exclusively locked by another process (Altium Designer).")
 
 
 # ---------------------------------------------------------------------------
@@ -1386,37 +1472,31 @@ def build_intlib(
     )
 
     extra_files: list[Path] = []
-    if save_sources:
-        src_dir = out_dir / f"{file_stem}_sources"
-        src_dir.mkdir(parents=True, exist_ok=True)
-        schlib_path = src_dir / f"{file_stem}.SchLib"
-        pcblib_path = src_dir / f"{file_stem}.PcbLib"
-        schlib.save(schlib_path, sync_pin_text_data=True)
-        pcblib.save(pcblib_path)
-        extra_files.extend([schlib_path, pcblib_path])
-        if bundle.step_bytes:
-            step_path = src_dir / (bundle.step_filename or f"{file_stem}.step")
-            step_path.write_bytes(bundle.step_bytes)
-            extra_files.append(step_path)
+    with tempfile.TemporaryDirectory(prefix="lcsc_intlib_") as tmp:
+        tmp_dir = Path(tmp)
+        staged_sch = tmp_dir / f"{file_stem}.SchLib"
+        staged_pcb = tmp_dir / f"{file_stem}.PcbLib"
+        staged_intlib = tmp_dir / f"{file_stem}.IntLib"
+        schlib.save(staged_sch, sync_pin_text_data=True)
+        pcblib.save(staged_pcb)
         AltiumIntLib.create_from_libraries(
-            intlib_path,
-            schlib_paths=[schlib_path],
-            pcblib_paths=[pcblib_path],
+            staged_intlib,
+            schlib_paths=[staged_sch],
+            pcblib_paths=[staged_pcb],
             overwrite=True,
         )
-    else:
-        with tempfile.TemporaryDirectory(prefix="lcsc_intlib_") as tmp:
-            tmp_dir = Path(tmp)
-            schlib_path = tmp_dir / f"{file_stem}.SchLib"
-            pcblib_path = tmp_dir / f"{file_stem}.PcbLib"
-            schlib.save(schlib_path, sync_pin_text_data=True)
-            pcblib.save(pcblib_path)
-            AltiumIntLib.create_from_libraries(
-                intlib_path,
-                schlib_paths=[schlib_path],
-                pcblib_paths=[pcblib_path],
-                overwrite=True,
-            )
+        intlib_path = safe_install_file(staged_intlib, intlib_path, warnings_out=warnings_list)
+
+        if save_sources:
+            src_dir = out_dir / f"{file_stem}_sources"
+            src_dir.mkdir(parents=True, exist_ok=True)
+            schlib_path = safe_install_file(staged_sch, src_dir / f"{file_stem}.SchLib", warnings_out=warnings_list)
+            pcblib_path = safe_install_file(staged_pcb, src_dir / f"{file_stem}.PcbLib", warnings_out=warnings_list)
+            extra_files.extend([schlib_path, pcblib_path])
+            if bundle.step_bytes:
+                step_path = src_dir / (bundle.step_filename or f"{file_stem}.step")
+                step_path.write_bytes(bundle.step_bytes)
+                extra_files.append(step_path)
 
     return BuildResult(
         intlib_path=intlib_path,
