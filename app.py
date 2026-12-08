@@ -2075,8 +2075,12 @@ class LcscToIntLibApp(ctk.CTk):
         bg = BG_PANEL if self._integrate_log_count % 2 == 0 else BG_ROW_ALT
         self._integrate_log_count += 1
 
+        existing_rows = self.int_log_scroll.pack_slaves()
         row = ctk.CTkFrame(self.int_log_scroll, fg_color=bg, corner_radius=1, height=28)
-        row.pack(fill="x", padx=1, pady=1)
+        if existing_rows:
+            row.pack(fill="x", padx=1, pady=1, before=existing_rows[0])
+        else:
+            row.pack(fill="x", padx=1, pady=1)
         row.grid_columnconfigure(1, weight=1)
 
         ts = datetime.now().strftime("%H:%M:%S")
@@ -3126,8 +3130,12 @@ class LcscToIntLibApp(ctk.CTk):
         bg = BG_PANEL if self._history_count % 2 == 0 else BG_ROW_ALT
         self._history_count += 1
 
+        existing_rows = self.history_scroll.pack_slaves()
         row = ctk.CTkFrame(self.history_scroll, fg_color=bg, corner_radius=1, height=28)
-        row.pack(fill="x", padx=1, pady=1)
+        if existing_rows:
+            row.pack(fill="x", padx=1, pady=1, before=existing_rows[0])
+        else:
+            row.pack(fill="x", padx=1, pady=1)
         row.grid_columnconfigure(1, weight=1)
 
         ts = datetime.now().strftime("%H:%M:%S")
