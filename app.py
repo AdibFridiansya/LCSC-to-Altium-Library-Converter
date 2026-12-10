@@ -2220,6 +2220,7 @@ class LcscToIntLibApp(ctk.CTk):
 
     def _set_symbol_source(self, source: str) -> None:
         self._symbol_source = source
+        self._sym_fetch_seq += 1  # Invalidate any in-flight Celestial fetch from an earlier state
         self._refresh_symbol_buttons()
         if self.current_bundle is None:
             self.lbl_pin_safety.configure(
@@ -2228,7 +2229,11 @@ class LcscToIntLibApp(ctk.CTk):
             )
             return
         if source == "celestial":
-            tpl = TEMPLATES_BY_LABEL.get(self.celestial_tpl_var.get()) or CELESTIAL_TEMPLATES[0]
+            tpl = (
+                self._selected_celestial_tpl
+                or TEMPLATES_BY_LABEL.get(self.celestial_tpl_var.get())
+                or CELESTIAL_TEMPLATES[0]
+            )
             self._activate_celestial_template(tpl)
         else:
             self._render_symbol_preview_card()
@@ -2311,10 +2316,10 @@ class LcscToIntLibApp(ctk.CTk):
         def worker() -> None:
             try:
                 sym = load_celestial_symbol(tpl)
-                self.after(0, lambda s=sym: self._on_celestial_symbol_loaded(seq, tpl, s))
+                self._safe_after(0, lambda s=sym: self._on_celestial_symbol_loaded(seq, tpl, s))
             except Exception as exc:
                 err_msg = str(exc)
-                self.after(0, lambda m=err_msg: self._on_celestial_symbol_error(seq, m))
+                self._safe_after(0, lambda m=err_msg: self._on_celestial_symbol_error(seq, m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2355,44 +2360,48 @@ class LcscToIntLibApp(ctk.CTk):
 
     def _render_symbol_preview_card(self) -> None:
         self._update_pin_safety_badge()
-        pw = max(176, self._sym_card_width - 16)
+        pw = max(176, int(self._sym_card_width) - 16)
         ph = 112
-        if self._symbol_source == "celestial":
-            sym = self.current_celestial_sym
-            tpl = self._selected_celestial_tpl
-            if sym is None or tpl is None:
-                self.sym_preview_label.configure(image=None, text="Select symbol")
-                return
-            pm = self._current_pin_map.pin_map if (self._current_pin_map and self._current_pin_map.ok) else None
-            badge_col = (
-                (0, 122, 204)
-                if (self._current_pin_map and self._current_pin_map.severity == "ok")
-                else ((185, 120, 20) if (self._current_pin_map and self._current_pin_map.severity == "warn") else (190, 55, 55))
-            )
-            short_lbl = tpl.label if len(tpl.label) <= 22 else (tpl.label[:20] + "…")
-            img = render_symbol_preview(
-                sym,
-                pw,
-                ph,
-                pin_map=pm,
-                badge_text=f"Celestial: {short_lbl}",
-                badge_color=badge_col,
-            )
-        else:
-            sym = self.current_easyeda_sym
-            if sym is None:
-                self.sym_preview_label.configure(image=None, text="No Symbol")
-                return
-            img = render_symbol_preview(
-                sym,
-                pw,
-                ph,
-                badge_text="EasyEDA",
-                badge_color=(72, 72, 78),
-            )
+        try:
+            if self._symbol_source == "celestial":
+                sym = self.current_celestial_sym
+                tpl = self._selected_celestial_tpl
+                if sym is None or tpl is None:
+                    self.sym_preview_label.configure(image=None, text="Select symbol")
+                    return
+                pm = self._current_pin_map.pin_map if (self._current_pin_map and self._current_pin_map.ok) else None
+                badge_col = (
+                    (0, 122, 204)
+                    if (self._current_pin_map and self._current_pin_map.severity == "ok")
+                    else ((185, 120, 20) if (self._current_pin_map and self._current_pin_map.severity == "warn") else (190, 55, 55))
+                )
+                short_lbl = tpl.label if len(tpl.label) <= 22 else (tpl.label[:20] + "…")
+                img = render_symbol_preview(
+                    sym,
+                    pw,
+                    ph,
+                    pin_map=pm,
+                    badge_text=f"Celestial: {short_lbl}",
+                    badge_color=badge_col,
+                )
+            else:
+                sym = self.current_easyeda_sym
+                if sym is None:
+                    self.sym_preview_label.configure(image=None, text="No Symbol")
+                    return
+                img = render_symbol_preview(
+                    sym,
+                    pw,
+                    ph,
+                    badge_text="EasyEDA",
+                    badge_color=(72, 72, 78),
+                )
 
-        self._sym_preview_ctk = ctk.CTkImage(light_image=img, dark_image=img, size=img.size)
-        self.sym_preview_label.configure(image=self._sym_preview_ctk, text="")
+            self._sym_preview_ctk = ctk.CTkImage(light_image=img, dark_image=img, size=img.size)
+            self.sym_preview_label.configure(image=self._sym_preview_ctk, text="")
+        except Exception as exc:
+            self._sym_preview_ctk = None
+            self.sym_preview_label.configure(image=None, text=f"Preview error:\n{str(exc)[:42]}")
 
     def _open_symbol_compare_dialog(self) -> None:
         """Open Full Celestial Library Browser (7,800+ symbols) & Side-by-Side Symbol Compare."""
@@ -3024,6 +3033,8 @@ class LcscToIntLibApp(ctk.CTk):
             self.thumb_label.configure(image=None, text="No Preview")
 
         # Build live schematic symbol preview & run pin-safe Celestial auto-detect
+        self._sym_fetch_seq += 1  # Cancel any stale background Celestial fetch from previous part
+        self.current_celestial_sym = None
         try:
             self.current_easyeda_sym, self.current_parsed_sym = build_preview_symbol(
                 bundle,
@@ -3032,15 +3043,17 @@ class LcscToIntLibApp(ctk.CTk):
             self.current_parsed_fp = parse_easyeda_footprint(
                 bundle.raw_result, fallback_name=f"{meta.lcsc_id}_FP"
             )
-            self.current_celestial_sym = None
-            self.btn_sym_compare.configure(state="normal")
-            self._auto_select_symbol_for_current_part()
-        except Exception:
+        except Exception as exc:
             self.current_easyeda_sym = None
             self.current_parsed_sym = None
             self.current_parsed_fp = None
-            self.btn_sym_compare.configure(state="disabled")
-            self.sym_preview_label.configure(image=None, text="No Symbol")
+            self._symbol_source = "easyeda"
+            self._refresh_symbol_buttons()
+            self.sym_preview_label.configure(image=None, text=f"Preview unavailable\n({str(exc)[:32]})")
+            self.lbl_pin_safety.configure(text="EasyEDA preview unavailable", text_color=STATUS_WARN)
+        else:
+            self.btn_sym_compare.configure(state="normal")
+            self._auto_select_symbol_for_current_part()
 
         # Clean 3D STEP status (without "(No PCB)")
         if bundle.step_bytes:

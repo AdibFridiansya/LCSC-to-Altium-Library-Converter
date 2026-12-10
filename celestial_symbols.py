@@ -31,8 +31,29 @@ CACHE_DIR = Path(__file__).resolve().parent / "assets" / "celestial_cache"
 INDEX_CACHE_PATH = CACHE_DIR / "catalog_index.json"
 INDEX_TTL_SECONDS = 7 * 24 * 3600  # Refresh full catalog index weekly
 
-_SESSION = requests.Session()
-_SESSION.headers.update({"User-Agent": "LCSC-to-Altium-Library-Converter/1.1"})
+_HTTP_HEADERS = {"User-Agent": "LCSC-to-Altium-Library-Converter/1.1"}
+
+
+def _http_get_with_retry(url: str, *, timeout: tuple[float, float] = (5.0, 12.0), attempts: int = 2) -> requests.Response:
+    """Thread-safe HTTP GET using a fresh Session per call (prevents stale keep-alive hangs)."""
+    last_exc: Exception | None = None
+    for i in range(max(1, attempts)):
+        try:
+            with requests.Session() as sess:
+                sess.headers.update(_HTTP_HEADERS)
+                resp = sess.get(url, timeout=timeout)
+                if resp.status_code >= 500 and i + 1 < attempts:
+                    time.sleep(0.35)
+                    continue
+                resp.raise_for_status()
+                return resp
+        except Exception as exc:
+            last_exc = exc
+            if i + 1 < attempts:
+                time.sleep(0.35)
+                continue
+            raise
+    raise last_exc or RuntimeError(f"Failed to GET {url}")
 
 
 @dataclass(frozen=True)
@@ -513,8 +534,7 @@ def load_celestial_catalog_index(force_refresh: bool = False, timeout: float = 2
 
     # Fetch full repository tree in 1 GitHub API call
     try:
-        resp = _SESSION.get(CELESTIAL_TREE_API, timeout=(6, timeout))
-        resp.raise_for_status()
+        resp = _http_get_with_retry(CELESTIAL_TREE_API, timeout=(6.0, timeout), attempts=2)
         tree = resp.json().get("tree", [])
         entries: list[CelestialCatalogEntry] = []
         for node in tree:
@@ -639,11 +659,13 @@ def fetch_celestial_schlib_path(template: CelestialTemplate, timeout: float = 15
         return local_path
 
     url = CELESTIAL_RAW_BASE + quote(template.rel_path)
-    resp = _SESSION.get(url, timeout=(6, timeout))
-    resp.raise_for_status()
+    resp = _http_get_with_retry(url, timeout=(5.0, timeout), attempts=2)
     if len(resp.content) < 256:
         raise ValueError(f"Downloaded Celestial symbol '{template.label}' is empty or invalid.")
-    local_path.write_bytes(resp.content)
+    # Atomic write so concurrent or interrupted downloads never corrupt the cache file
+    tmp_path = local_path.with_suffix(f".SchLib.{time.time_ns() % 1000000}.tmp")
+    tmp_path.write_bytes(resp.content)
+    tmp_path.replace(local_path)
     _MEMORY_SCHLIB_CACHE[template.key] = local_path
     return local_path
 

@@ -259,13 +259,17 @@ def render_symbol_preview(
         if getattr(e, "owner_part_id", 1) not in (0, 1):
             continue
         c = e.location_mils
-        rx = float(e.radius_mils)
-        ry = float(e.secondary_radius_mils or rx)
+        rx = abs(float(e.radius_mils))
+        ry = abs(float(e.secondary_radius_mils or rx))
         p0 = to_px(c.x_mils - rx, c.y_mils + ry)
         p1 = to_px(c.x_mils + rx, c.y_mils - ry)
+        ex0, ex1 = min(p0[0], p1[0]), max(p0[0], p1[0])
+        ey0, ey1 = min(p0[1], p1[1]), max(p0[1], p1[1])
+        if ex1 - ex0 < 0.5 or ey1 - ey0 < 0.5:
+            continue
         fill_col = _rgb(e.area_color_rgb, (255, 255, 176)) if getattr(e, "is_solid", False) else None
         out_col = _rgb(e.color_rgb, (0, 0, 255))
-        draw.ellipse([p0[0], p0[1], p1[0], p1[1]], fill=fill_col, outline=out_col, width=stroke_w(e.line_width))
+        draw.ellipse([ex0, ey0, ex1, ey1], fill=fill_col, outline=out_col, width=stroke_w(e.line_width))
 
     # 5. Polylines
     for pl in symbol.polylines:
