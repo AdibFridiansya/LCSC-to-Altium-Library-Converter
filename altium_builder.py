@@ -41,7 +41,7 @@ from easyeda_parser import (
     parse_easyeda_footprint,
     parse_easyeda_symbol,
 )
-from lcsc_api import ComponentBundle
+from lcsc_api import ComponentBundle, download_datasheet_bytes
 
 
 @dataclass
@@ -66,6 +66,7 @@ class BuildResult:
     extra_files: list[Path] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     symbol_source: str = "EasyEDA"
+    datasheet_path: Path | None = None
 
 
 _LAYER_MAP: dict[int, PcbLayer] = {
@@ -1424,6 +1425,7 @@ def build_intlib(
     extra_z_offset_mm: float = 0.0,
     celestial_template: CelestialTemplate | None = None,
     celestial_pin_map: PinMappingResult | None = None,
+    datasheet_output_dir: Path | str | None = None,
 ) -> BuildResult:
     """Convert a fetched ComponentBundle directly into a standalone Altium .IntLib."""
     out_dir = Path(output_dir)
@@ -1498,6 +1500,24 @@ def build_intlib(
                 step_path.write_bytes(bundle.step_bytes)
                 extra_files.append(step_path)
 
+        datasheet_saved: Path | None = None
+        if datasheet_output_dir is not None:
+            if meta.datasheet_url:
+                try:
+                    pdf_bytes = download_datasheet_bytes(meta.datasheet_url)
+                    ds_dir = Path(datasheet_output_dir)
+                    ds_dir.mkdir(parents=True, exist_ok=True)
+                    staged_pdf = tmp_dir / f"{file_stem}.pdf"
+                    staged_pdf.write_bytes(pdf_bytes)
+                    datasheet_saved = safe_install_file(
+                        staged_pdf, ds_dir / f"{file_stem}.pdf", warnings_out=warnings_list
+                    )
+                    extra_files.append(datasheet_saved)
+                except Exception as exc:
+                    warnings_list.append(f"Datasheet PDF download failed: {exc}")
+            else:
+                warnings_list.append("No datasheet URL available for this component.")
+
     return BuildResult(
         intlib_path=intlib_path,
         symbol_name=symbol_display_name,
@@ -1509,4 +1529,5 @@ def build_intlib(
         extra_files=extra_files,
         warnings=warnings_list,
         symbol_source=symbol_source,
+        datasheet_path=datasheet_saved,
     )

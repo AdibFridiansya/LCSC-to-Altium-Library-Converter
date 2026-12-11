@@ -145,8 +145,10 @@ def _load_config() -> dict:
     return {
         "output_dir": str(DEFAULT_OUTPUT_DIR),
         "integrate_output_dir": str(DEFAULT_OUTPUT_DIR),
+        "datasheet_dir": str(DEFAULT_OUTPUT_DIR / "Datasheets"),
         "auto_clipboard": True,
         "save_sources": False,
+        "save_datasheet": False,
         "altium_native_style": True,
         "auto_celestial": True,
         "preview_pane_width": 295,
@@ -465,6 +467,9 @@ class LcscToIntLibApp(ctk.CTk):
         self.cfg = _load_config()
         self.output_dir = Path(self.cfg.get("output_dir") or DEFAULT_OUTPUT_DIR)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.datasheet_dir = Path(
+            self.cfg.get("datasheet_dir") or (self.output_dir / "Datasheets")
+        )
         self.integrate_output_dir = Path(
             self.cfg.get("integrate_output_dir") or self.output_dir
         )
@@ -1312,7 +1317,7 @@ class LcscToIntLibApp(ctk.CTk):
         ctk.CTkLabel(
             dir_row,
             text="Output",
-            width=50,
+            width=62,
             anchor="w",
             font=ctk.CTkFont(family=FONT_UI, size=11),
             text_color=TEXT_SECONDARY,
@@ -1362,9 +1367,66 @@ class LcscToIntLibApp(ctk.CTk):
             command=self._open_output_dir,
         ).grid(row=0, column=3)
 
+        # Collapsible Datasheet PDF Output Folder row (shown only when 'Save Datasheet (.PDF)' is checked)
+        self.ds_dir_row = ctk.CTkFrame(exp_body, fg_color="transparent")
+        self.ds_dir_row.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            self.ds_dir_row,
+            text="Datasheet",
+            width=62,
+            anchor="w",
+            font=ctk.CTkFont(family=FONT_UI, size=11),
+            text_color=TEXT_SECONDARY,
+        ).grid(row=0, column=0, padx=(0, 6), sticky="w")
+
+        self.ds_dir_var = ctk.StringVar(value=str(self.datasheet_dir))
+        ctk.CTkEntry(
+            self.ds_dir_row,
+            textvariable=self.ds_dir_var,
+            height=27,
+            corner_radius=2,
+            border_width=1,
+            state="readonly",
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_MONO, size=11),
+        ).grid(row=0, column=1, padx=(0, 6), sticky="ew")
+
+        ctk.CTkButton(
+            self.ds_dir_row,
+            text="...",
+            width=34,
+            height=27,
+            corner_radius=2,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            fg_color=BG_BTN,
+            hover_color=BG_BTN_HOVER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_UI, size=11),
+            command=self._choose_datasheet_dir,
+        ).grid(row=0, column=2, padx=(0, 4))
+
+        ctk.CTkButton(
+            self.ds_dir_row,
+            text="Open",
+            width=56,
+            height=27,
+            corner_radius=2,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            fg_color=BG_BTN,
+            hover_color=BG_BTN_HOVER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_UI, size=11),
+            command=self._open_datasheet_dir,
+        ).grid(row=0, column=3)
+
         opt_row = ctk.CTkFrame(exp_body, fg_color="transparent")
-        opt_row.grid(row=1, column=0, padx=8, pady=(0, 7), sticky="ew")
-        opt_row.grid_columnconfigure(3, weight=1)
+        opt_row.grid(row=2, column=0, padx=8, pady=(0, 7), sticky="ew")
+        opt_row.grid_columnconfigure(4, weight=1)
 
         self.altium_style_var = ctk.BooleanVar(
             value=bool(self.cfg.get("altium_native_style", True))
@@ -1383,7 +1445,7 @@ class LcscToIntLibApp(ctk.CTk):
             border_color=BORDER_INPUT,
             font=ctk.CTkFont(family=FONT_UI, size=11),
             text_color=TEXT_PRIMARY,
-        ).grid(row=0, column=0, padx=(0, 14), sticky="w")
+        ).grid(row=0, column=0, padx=(0, 12), sticky="w")
 
         self.auto_celestial_var = ctk.BooleanVar(
             value=bool(self.cfg.get("auto_celestial", True))
@@ -1402,7 +1464,7 @@ class LcscToIntLibApp(ctk.CTk):
             border_color=BORDER_INPUT,
             font=ctk.CTkFont(family=FONT_UI, size=11),
             text_color=TEXT_PRIMARY,
-        ).grid(row=0, column=1, padx=(0, 14), sticky="w")
+        ).grid(row=0, column=1, padx=(0, 12), sticky="w")
 
         self.save_sources_var = ctk.BooleanVar(
             value=bool(self.cfg.get("save_sources", False))
@@ -1421,10 +1483,29 @@ class LcscToIntLibApp(ctk.CTk):
             border_color=BORDER_INPUT,
             font=ctk.CTkFont(family=FONT_UI, size=11),
             text_color=TEXT_SECONDARY,
-        ).grid(row=0, column=2, sticky="w")
+        ).grid(row=0, column=2, padx=(0, 12), sticky="w")
+
+        self.save_datasheet_var = ctk.BooleanVar(
+            value=bool(self.cfg.get("save_datasheet", False))
+        )
+        ctk.CTkCheckBox(
+            opt_row,
+            text="Save Datasheet (.PDF)",
+            variable=self.save_datasheet_var,
+            command=self._on_toggle_save_datasheet,
+            checkbox_width=16,
+            checkbox_height=16,
+            corner_radius=2,
+            border_width=1,
+            fg_color=ALTIUM_BLUE,
+            hover_color=ALTIUM_BLUE_HOVER,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(family=FONT_UI, size=11),
+            text_color=TEXT_SECONDARY,
+        ).grid(row=0, column=3, sticky="w")
 
         rot_box = ctk.CTkFrame(opt_row, fg_color="transparent")
-        rot_box.grid(row=0, column=3, sticky="e")
+        rot_box.grid(row=0, column=4, sticky="e")
 
         ctk.CTkLabel(
             rot_box,
@@ -1462,7 +1543,8 @@ class LcscToIntLibApp(ctk.CTk):
             state="disabled",
             command=self._start_download,
         )
-        self.download_btn.grid(row=2, column=0, padx=8, pady=(0, 7), sticky="ew")
+        self.download_btn.grid(row=3, column=0, padx=8, pady=(0, 7), sticky="ew")
+        self._sync_datasheet_dir_visibility()
 
         # 4. Recent Exports + Split 3D/2D Preview Pane (Altium style with draggable slider!)
         hist_outer, hist_body = self._make_section(bottom_pane, "Recent Exports")
@@ -2181,6 +2263,17 @@ class LcscToIntLibApp(ctk.CTk):
     def _on_toggle_sources(self) -> None:
         self.cfg["save_sources"] = bool(self.save_sources_var.get())
         _save_config(self.cfg)
+
+    def _sync_datasheet_dir_visibility(self) -> None:
+        if self.save_datasheet_var.get():
+            self.ds_dir_row.grid(row=1, column=0, padx=8, pady=(0, 5), sticky="ew")
+        else:
+            self.ds_dir_row.grid_remove()
+
+    def _on_toggle_save_datasheet(self) -> None:
+        self.cfg["save_datasheet"] = bool(self.save_datasheet_var.get())
+        _save_config(self.cfg)
+        self._sync_datasheet_dir_visibility()
 
     def _on_toggle_altium_style(self) -> None:
         self.cfg["altium_native_style"] = bool(self.altium_style_var.get())
@@ -3087,6 +3180,7 @@ class LcscToIntLibApp(ctk.CTk):
         bundle = self.current_bundle
         out_dir = self.output_dir
         save_sources = bool(self.save_sources_var.get())
+        save_datasheet_dir = self.datasheet_dir if self.save_datasheet_var.get() else None
         altium_style = bool(self.altium_style_var.get())
         rot_str = self.rot_z_var.get().replace("°", "").strip()
         extra_rot_z = float(rot_str or 0.0)
@@ -3107,7 +3201,12 @@ class LcscToIntLibApp(ctk.CTk):
                 self._set_status(f"Blocked: {reason} — switch to EasyEDA or a matching symbol", STATUS_ERR)
                 return
 
-        self._set_busy(True, f"Building {bundle.meta.title}.IntLib...")
+        busy_msg = (
+            f"Building {bundle.meta.title}.IntLib + Datasheet PDF..."
+            if save_datasheet_dir is not None
+            else f"Building {bundle.meta.title}.IntLib..."
+        )
+        self._set_busy(True, busy_msg)
 
         def worker() -> None:
             try:
@@ -3119,11 +3218,12 @@ class LcscToIntLibApp(ctk.CTk):
                     extra_rot_z_deg=extra_rot_z,
                     celestial_template=cel_tpl,
                     celestial_pin_map=cel_map,
+                    datasheet_output_dir=save_datasheet_dir,
                 )
-                self.after(0, lambda: self._on_build_done(res))
+                self._safe_after(0, lambda: self._on_build_done(res))
             except Exception as exc:
                 err_msg = f"Build failed: {exc}"
-                self.after(0, lambda m=err_msg: self._on_error(m))
+                self._safe_after(0, lambda m=err_msg: self._on_error(m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3131,7 +3231,8 @@ class LcscToIntLibApp(ctk.CTk):
         self._set_busy(False)
         self.download_btn.configure(state="normal")
         size_kb = res.intlib_path.stat().st_size / 1024.0
-        self._set_status(f"Saved {res.intlib_path.name} ({size_kb:.1f} KB)", STATUS_OK)
+        ds_note = f" + {res.datasheet_path.name}" if res.datasheet_path else ""
+        self._set_status(f"Saved {res.intlib_path.name} ({size_kb:.1f} KB){ds_note}", STATUS_OK)
         self._add_history_entry(res, size_kb)
         if self._preview_visible:
             self._open_3d_preview_for_intlib(res.intlib_path)
@@ -3165,9 +3266,10 @@ class LcscToIntLibApp(ctk.CTk):
         ).grid(row=0, column=0, padx=(8, 4), pady=4)
 
         sym_tag = f" • {res.symbol_source}" if res.symbol_source.startswith("Celestial") else ""
+        pdf_tag = " • PDF" if res.datasheet_path else ""
         name_lbl = ctk.CTkLabel(
             row,
-            text=f"{res.intlib_path.name}   ({res.pin_count}P / {res.pad_count}Pad, {size_kb:.0f} KB{sym_tag})",
+            text=f"{res.intlib_path.name}   ({res.pin_count}P / {res.pad_count}Pad, {size_kb:.0f} KB{sym_tag}{pdf_tag})",
             font=ctk.CTkFont(family=FONT_UI, size=11),
             text_color=TEXT_PRIMARY,
             anchor="w",
@@ -3266,6 +3368,22 @@ class LcscToIntLibApp(ctk.CTk):
     def _open_output_dir(self) -> None:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         os.startfile(str(self.output_dir))
+
+    def _choose_datasheet_dir(self) -> None:
+        initial = str(self.datasheet_dir if self.datasheet_dir.exists() else self.output_dir)
+        chosen = filedialog.askdirectory(
+            initialdir=initial, title="Select Datasheet (.PDF) Folder"
+        )
+        if chosen:
+            self.datasheet_dir = Path(chosen)
+            self.datasheet_dir.mkdir(parents=True, exist_ok=True)
+            self.ds_dir_var.set(str(self.datasheet_dir))
+            self.cfg["datasheet_dir"] = str(self.datasheet_dir)
+            _save_config(self.cfg)
+
+    def _open_datasheet_dir(self) -> None:
+        self.datasheet_dir.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(self.datasheet_dir))
 
     @staticmethod
     def _reveal_in_explorer(file_path: Path) -> None:

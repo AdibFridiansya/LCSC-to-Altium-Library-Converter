@@ -441,6 +441,41 @@ def fetch_component(
     return bundle
 
 
+def download_datasheet_bytes(datasheet_url: str, *, timeout: tuple[float, float] = (6.0, 20.0)) -> bytes:
+    """Download a component PDF datasheet from LCSC / EasyEDA with retry and PDF validation."""
+    url = _normalize_url(datasheet_url)
+    if not url:
+        raise ValueError("Datasheet URL is empty.")
+    headers = dict(HEADERS)
+    headers["Referer"] = "https://www.lcsc.com/"
+    headers["Accept"] = "application/pdf,application/octet-stream,*/*"
+
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            with requests.Session() as sess:
+                sess.headers.update(headers)
+                resp = sess.get(url, timeout=timeout, allow_redirects=True)
+                if resp.status_code >= 500 and attempt == 0:
+                    time.sleep(0.4)
+                    continue
+                resp.raise_for_status()
+                content = resp.content
+                if len(content) < 256:
+                    raise ValueError("Downloaded datasheet file is empty or truncated.")
+                # Check standard PDF header (%PDF-)
+                if b"%PDF" not in content[:1024]:
+                    raise ValueError("Server did not return a valid PDF document.")
+                return content
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.4)
+                continue
+            raise
+    raise last_exc or RuntimeError("Failed to download datasheet PDF.")
+
+
 def search_lcsc_keyword(keyword: str, limit: int = 12) -> list[SearchHit]:
     """Search EasyEDA/LCSC component catalog by MPN or keyword."""
     query = keyword.strip()
