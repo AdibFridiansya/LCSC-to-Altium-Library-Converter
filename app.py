@@ -1026,22 +1026,53 @@ class LcscToIntLibApp(ctk.CTk):
         search_row.grid_columnconfigure(2, weight=1)
 
         self.search_source_var = ctk.StringVar(value="LCSC")
-        self.search_source_btn = ctk.CTkButton(
+        self.search_source_btn = ctk.CTkFrame(
             search_row,
-            text="LCSC  ▾",
-            width=136,
+            width=142,
             height=28,
             corner_radius=2,
             border_width=1,
             border_color=BORDER_INPUT,
             fg_color=BG_BTN,
-            hover_color=ALTIUM_BLUE,
-            text_color=TEXT_PRIMARY,
-            anchor="w",
-            font=ctk.CTkFont(family=FONT_UI, size=11, weight="bold"),
-            command=self._toggle_search_source_popup,
+            cursor="hand2",
         )
         self.search_source_btn.grid(row=0, column=0, padx=(0, 6))
+        self.search_source_btn.grid_propagate(False)
+        self.search_source_btn.grid_columnconfigure(0, weight=1)
+        self.search_source_btn.grid_rowconfigure(0, weight=1)
+
+        self.search_source_lbl = ctk.CTkLabel(
+            self.search_source_btn,
+            text="LCSC",
+            anchor="w",
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_UI, size=11, weight="bold"),
+            cursor="hand2",
+        )
+        self.search_source_lbl.grid(row=0, column=0, padx=(8, 4), sticky="ew")
+
+        self.search_source_arrow = ctk.CTkLabel(
+            self.search_source_btn,
+            text="▾",
+            anchor="e",
+            text_color=TEXT_SECONDARY,
+            font=ctk.CTkFont(family=FONT_UI, size=11),
+            cursor="hand2",
+        )
+        self.search_source_arrow.grid(row=0, column=1, padx=(0, 8), sticky="e")
+
+        def _src_btn_enter(_e=None) -> None:
+            self.search_source_btn.configure(fg_color=ALTIUM_BLUE)
+            self.search_source_arrow.configure(text_color="#FFFFFF")
+
+        def _src_btn_leave(_e=None) -> None:
+            self.search_source_btn.configure(fg_color=BG_BTN)
+            self.search_source_arrow.configure(text_color=TEXT_SECONDARY)
+
+        for _w in (self.search_source_btn, self.search_source_lbl, self.search_source_arrow):
+            _w.bind("<Enter>", _src_btn_enter)
+            _w.bind("<Leave>", _src_btn_leave)
+            _w.bind("<Button-1>", lambda _e: self._toggle_search_source_popup())
 
         self.uc_fp_only_var = ctk.BooleanVar(value=False)
         self.uc_fp_only_chk = ctk.CTkCheckBox(
@@ -3408,7 +3439,7 @@ class LcscToIntLibApp(ctk.CTk):
 
     def _on_search_source_changed(self, value: str) -> None:
         self._close_search_source_popup()
-        self.search_source_btn.configure(text=f"{value}  ▾")
+        self.search_source_lbl.configure(text=value)
         self._hide_hits()
         if value == "User Contributed":
             self.uc_fp_only_chk.grid(row=0, column=1, padx=(0, 6))
