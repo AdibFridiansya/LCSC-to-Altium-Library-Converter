@@ -969,7 +969,7 @@ class LcscToIntLibApp(ctk.CTk):
         )
         self.hits_frame.grid_columnconfigure(0, weight=1)
 
-        # Vertical resizable splitter (Component Properties + Export  ↕  Recent Exports & 3D Preview)
+        # 3-pane vertical resizable splitter (Component Properties  ↕  Export  ↕  Recent Exports & 3D)
         self.search_vpaned = tk.PanedWindow(
             parent,
             orient="vertical",
@@ -983,21 +983,25 @@ class LcscToIntLibApp(ctk.CTk):
         )
         self.search_vpaned.grid(row=1, column=0, sticky="nsew")
 
-        top_pane = ctk.CTkFrame(self.search_vpaned, fg_color=BG_WINDOW, corner_radius=0)
-        top_pane.grid_columnconfigure(0, weight=1)
-        top_pane.grid_rowconfigure(0, weight=1)
-        top_pane.grid_rowconfigure(1, weight=0)
+        self.comp_pane = ctk.CTkFrame(self.search_vpaned, fg_color=BG_WINDOW, corner_radius=0)
+        self.comp_pane.grid_columnconfigure(0, weight=1)
+        self.comp_pane.grid_rowconfigure(0, weight=1)
+
+        self.exp_pane = ctk.CTkFrame(self.search_vpaned, fg_color=BG_WINDOW, corner_radius=0)
+        self.exp_pane.grid_columnconfigure(0, weight=1)
+        self.exp_pane.grid_rowconfigure(0, weight=1)
 
         bottom_pane = ctk.CTkFrame(self.search_vpaned, fg_color=BG_WINDOW, corner_radius=0)
         bottom_pane.grid_columnconfigure(0, weight=1)
         bottom_pane.grid_rowconfigure(0, weight=1)
 
-        self.search_vpaned.add(top_pane, minsize=345, stretch="never")
+        self.search_vpaned.add(self.comp_pane, minsize=215, stretch="never")
+        self.search_vpaned.add(self.exp_pane, minsize=142, stretch="never")
         self.search_vpaned.add(bottom_pane, minsize=120, stretch="always")
 
         # 2. Component Properties Section
-        comp_outer, comp_body = self._make_section(top_pane, "Component Properties")
-        comp_outer.grid(row=0, column=0, padx=8, pady=(2, 4), sticky="nsew")
+        comp_outer, comp_body = self._make_section(self.comp_pane, "Component Properties")
+        comp_outer.grid(row=0, column=0, padx=8, pady=(2, 2), sticky="nsew")
         comp_outer.grid_rowconfigure(1, weight=1)
         comp_body.grid_rowconfigure(0, weight=1)
         comp_body.grid_columnconfigure(1, weight=1)
@@ -1305,9 +1309,10 @@ class LcscToIntLibApp(ctk.CTk):
         )
         self.lbl_pin_safety.grid(row=3, column=0, padx=6, pady=(0, 4), sticky="ew")
 
-        # 3. Export Section
-        exp_outer, exp_body = self._make_section(top_pane, "Export")
-        exp_outer.grid(row=1, column=0, padx=8, pady=(2, 4), sticky="ew")
+        # 3. Export Section (in its own resizable pane between Component Properties and Recent Exports)
+        exp_outer, exp_body = self._make_section(self.exp_pane, "Export")
+        exp_outer.grid(row=0, column=0, padx=8, pady=(2, 2), sticky="nsew")
+        exp_outer.grid_rowconfigure(1, weight=1)
         exp_body.grid_columnconfigure(0, weight=1)
 
         dir_row = ctk.CTkFrame(exp_body, fg_color="transparent")
@@ -2267,8 +2272,16 @@ class LcscToIntLibApp(ctk.CTk):
     def _sync_datasheet_dir_visibility(self) -> None:
         if self.save_datasheet_var.get():
             self.ds_dir_row.grid(row=1, column=0, padx=8, pady=(0, 5), sticky="ew")
+            try:
+                self.search_vpaned.paneconfigure(self.exp_pane, minsize=178)
+            except Exception:
+                pass
         else:
             self.ds_dir_row.grid_remove()
+            try:
+                self.search_vpaned.paneconfigure(self.exp_pane, minsize=142)
+            except Exception:
+                pass
 
     def _on_toggle_save_datasheet(self) -> None:
         self.cfg["save_datasheet"] = bool(self.save_datasheet_var.get())
