@@ -1049,7 +1049,7 @@ class LcscToIntLibApp(ctk.CTk):
             font=ctk.CTkFont(family=FONT_UI, size=11, weight="bold"),
             cursor="hand2",
         )
-        self.search_source_lbl.grid(row=0, column=0, padx=(8, 4), sticky="ew")
+        self.search_source_lbl.grid(row=0, column=0, padx=(8, 4), sticky="w")
 
         self.search_source_arrow = ctk.CTkLabel(
             self.search_source_btn,
@@ -1061,17 +1061,13 @@ class LcscToIntLibApp(ctk.CTk):
         )
         self.search_source_arrow.grid(row=0, column=1, padx=(0, 8), sticky="e")
 
-        def _src_btn_enter(_e=None) -> None:
-            self.search_source_btn.configure(fg_color=ALTIUM_BLUE)
-            self.search_source_arrow.configure(text_color="#FFFFFF")
-
-        def _src_btn_leave(_e=None) -> None:
-            self.search_source_btn.configure(fg_color=BG_BTN)
-            self.search_source_arrow.configure(text_color=TEXT_SECONDARY)
+        def _src_btn_hover(active: bool) -> None:
+            # Stay neutral Altium gray when hovering the closed button (blue only inside open menu)
+            self.search_source_btn.configure(fg_color=BG_BTN_HOVER if active else BG_BTN)
 
         for _w in (self.search_source_btn, self.search_source_lbl, self.search_source_arrow):
-            _w.bind("<Enter>", _src_btn_enter)
-            _w.bind("<Leave>", _src_btn_leave)
+            _w.bind("<Enter>", lambda _e: _src_btn_hover(True))
+            _w.bind("<Leave>", lambda _e: _src_btn_hover(False))
             _w.bind("<Button-1>", lambda _e: self._toggle_search_source_popup())
 
         self.uc_fp_only_var = ctk.BooleanVar(value=False)
