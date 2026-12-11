@@ -672,12 +672,14 @@ def _build_schlib(
         symbol.set_part_count(parsed.part_count)
 
     # 1. Rectangles (drawn first as background)
+    # Standard Altium Designer symbols use crisp 90-degree corners (RECORD=14),
+    # never rounded corners (RECORD=10), when Altium Native Style is enabled.
     for r in parsed.rects:
         x1, y1 = int(round(r.x1_mils)), int(round(r.y1_mils))
         x2, y2 = int(round(r.x2_mils)), int(round(r.y2_mils))
         if x1 == x2 or y1 == y2:
             continue
-        if r.rx_mils >= 10.0 or r.ry_mils >= 10.0:
+        if (not altium_native_style) and (r.rx_mils >= 10.0 or r.ry_mils >= 10.0):
             symbol.add_rounded_rectangle(
                 x1,
                 y1,

@@ -8,7 +8,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from altium_monkey import AltiumIntLib, AltiumPcbLib, AltiumSchLib
+from altium_monkey import (
+    AltiumIntLib,
+    AltiumPcbLib,
+    AltiumSchLib,
+    AltiumSchRoundedRectangle,
+)
 
 from altium_builder import extract_component_value, safe_install_file
 
@@ -222,6 +227,14 @@ def _sanitize_schlib_for_intlib(schlib: AltiumSchLib) -> None:
                     cleaned_records.append(rec)
                     continue
                 rec_type = str(rec.get("RECORD", ""))
+                if rec_type == "10":
+                    # Upgrade Rounded Rectangle (RECORD=10) -> Altium standard 90-degree Rectangle (RECORD=14)
+                    rec["RECORD"] = "14"
+                    for k in list(rec.keys()):
+                        if k.lower().startswith(("cornerxradius", "corneryradius")):
+                            rec.pop(k, None)
+                    cleaned_records.append(rec)
+                    continue
                 if rec_type == "1":
                     _sanitize_raw_record_value(rec, "ComponentDescription")
                     cleaned_records.append(rec)
@@ -293,6 +306,37 @@ def _sanitize_schlib_for_intlib(schlib: AltiumSchLib) -> None:
                 param.name = pname
                 param.text = _clean_cp1252(param.text)
             seen_oop.add(folded)
+
+        # 4. Upgrade OOP AltiumSchRoundedRectangle (RECORD=10) -> sharp 90-degree Rectangle (RECORD=14)
+        #    preserving exact coordinates, colors, line width, fill, part ID, and z-order!
+        for idx, obj in enumerate(list(sym.objects)):
+            if isinstance(obj, AltiumSchRoundedRectangle):
+                orig_rec_idx = getattr(obj, "_record_index", None)
+                new_rect = sym.add_rectangle(
+                    int(round(obj.location_mils.x_mils)),
+                    int(round(obj.location_mils.y_mils)),
+                    int(round(obj.corner_mils.x_mils)),
+                    int(round(obj.corner_mils.y_mils)),
+                    color=obj.color,
+                    area_color=obj.area_color,
+                    line_width=obj.line_width,
+                    is_solid=bool(obj.is_solid),
+                    owner_part_id=int(getattr(obj, "owner_part_id", 1) or 1),
+                )
+                sym.remove_object(obj)
+                if orig_rec_idx is not None:
+                    try:
+                        new_rect._record_index = orig_rec_idx
+                    except Exception:
+                        pass
+                # Place new_rect at original z-order index so background stays behind pins/dot/text
+                try:
+                    backing = getattr(sym, "_objects", None)
+                    if isinstance(backing, list) and new_rect in backing:
+                        backing.remove(new_rect)
+                        backing.insert(min(idx, len(backing)), new_rect)
+                except Exception:
+                    pass
 
 
 def _sanitize_pcblib_for_intlib(pcblib: AltiumPcbLib) -> None:
