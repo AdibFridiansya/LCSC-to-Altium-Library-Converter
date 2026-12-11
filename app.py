@@ -3366,6 +3366,12 @@ class LcscToIntLibApp(ctk.CTk):
     # Search & Fetch
     # ------------------------------------------------------------------
     def _close_search_source_popup(self) -> None:
+        if getattr(self, "_source_popup_click_bind", None):
+            try:
+                self.unbind_all("<Button-1>")
+            except Exception:
+                pass
+            self._source_popup_click_bind = None
         if self._source_popup is not None:
             try:
                 self._source_popup.destroy()
@@ -3373,30 +3379,51 @@ class LcscToIntLibApp(ctk.CTk):
                 pass
             self._source_popup = None
 
+    def _on_source_popup_outside_click(self, event) -> None:
+        popup = self._source_popup
+        if popup is None or not popup.winfo_exists():
+            self._close_search_source_popup()
+            return
+        w = event.widget
+        # Ignore clicks inside the popup itself or on the source toggle button
+        cur = w
+        while cur is not None:
+            if cur in (popup, self.search_source_btn, self.search_source_lbl, self.search_source_arrow):
+                return
+            cur = getattr(cur, "master", None)
+        self._close_search_source_popup()
+
     def _toggle_search_source_popup(self) -> None:
         if self._source_popup is not None and self._source_popup.winfo_exists():
             self._close_search_source_popup()
             return
 
-        popup = tk.Toplevel(self)
-        popup.overrideredirect(True)
-        popup.configure(bg=BG_PANEL, bd=0, highlightthickness=0)
-        popup.attributes("-topmost", True)
-        self._source_popup = popup
-
         self.update_idletasks()
-        bx = self.search_source_btn.winfo_rootx()
-        by = self.search_source_btn.winfo_rooty() + self.search_source_btn.winfo_height() + 1
-        bw = max(150, self.search_source_btn.winfo_width())
+        # Coordinates relative to root window `self`
+        bx = self.search_source_btn.winfo_rootx() - self.winfo_rootx()
+        by = (
+            self.search_source_btn.winfo_rooty()
+            - self.winfo_rooty()
+            + self.search_source_btn.winfo_height()
+            + 1
+        )
+        bw = max(160, self.search_source_btn.winfo_width())
 
-        inner = tk.Frame(popup, bg=BG_PANEL, bd=0, highlightthickness=0)
-        inner.pack(fill="both", expand=True)
+        popup = tk.Frame(
+            self,
+            bg=BG_PANEL,
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=BORDER_PANEL,
+            highlightcolor=BORDER_PANEL,
+        )
+        self._source_popup = popup
 
         cur_val = self.search_source_var.get()
         for opt in ("LCSC", "User Contributed"):
             is_cur = (opt == cur_val)
             row = tk.Label(
-                inner,
+                popup,
                 text=f"  {opt}",
                 anchor="w",
                 bg=BG_MENUBAR_ACTIVE if is_cur else BG_PANEL,
@@ -3421,17 +3448,22 @@ class LcscToIntLibApp(ctk.CTk):
                 self._close_search_source_popup()
                 self.search_source_var.set(val)
                 self._on_search_source_changed(val)
+                return "break"
 
             row.bind("<Enter>", _on_enter)
             row.bind("<Leave>", _on_leave)
             row.bind("<Button-1>", _on_pick)
 
-        popup.update_idletasks()
-        ph = popup.winfo_reqheight()
-        popup.geometry(f"{bw}x{ph}+{bx}+{by}")
-        popup.bind("<FocusOut>", lambda _e: self._close_search_source_popup())
-        popup.bind("<Escape>", lambda _e: self._close_search_source_popup())
-        popup.focus_set()
+        popup.place(x=bx, y=by, width=bw)
+        popup.lift()
+
+        def _attach_dismiss() -> None:
+            if self._source_popup is popup and popup.winfo_exists():
+                self._source_popup_click_bind = self.bind_all(
+                    "<Button-1>", self._on_source_popup_outside_click, add="+"
+                )
+
+        self.after(30, _attach_dismiss)
 
     def _on_search_source_changed(self, value: str) -> None:
         self._close_search_source_popup()
