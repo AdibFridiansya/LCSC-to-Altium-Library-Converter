@@ -1120,14 +1120,51 @@ class LcscToIntLibApp(ctk.CTk):
         )
         self.refresh_btn.grid(row=0, column=5)
 
-        self.hits_frame = ctk.CTkScrollableFrame(
+        self._hit_row_buttons: list[tuple[ctk.CTkButton, str]] = []
+        self.hits_container = ctk.CTkFrame(
             search_body,
-            height=105,
-            corner_radius=2,
             fg_color=BG_INPUT,
+            corner_radius=2,
             border_width=1,
             border_color=BORDER_PANEL,
         )
+        self.hits_container.grid_columnconfigure(0, weight=1)
+
+        hits_hdr = ctk.CTkFrame(self.hits_container, fg_color=BG_HEADER, corner_radius=0, height=22)
+        hits_hdr.grid(row=0, column=0, sticky="ew")
+        hits_hdr.grid_propagate(False)
+        hits_hdr.grid_columnconfigure(0, weight=1)
+
+        self.hits_hdr_lbl = ctk.CTkLabel(
+            hits_hdr,
+            text="Search Results — click any item to preview",
+            font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.hits_hdr_lbl.grid(row=0, column=0, padx=8, sticky="w")
+
+        ctk.CTkButton(
+            hits_hdr,
+            text="✕ Hide",
+            width=50,
+            height=18,
+            corner_radius=1,
+            fg_color=BG_BTN,
+            hover_color=BG_BTN_HOVER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_UI, size=9),
+            command=self._hide_hits,
+        ).grid(row=0, column=1, padx=4, pady=2)
+
+        self.hits_frame = ctk.CTkScrollableFrame(
+            self.hits_container,
+            height=112,
+            corner_radius=0,
+            fg_color=BG_INPUT,
+            border_width=0,
+        )
+        self.hits_frame.grid(row=1, column=0, sticky="ew")
         self.hits_frame.grid_columnconfigure(0, weight=1)
 
         # 2. Component Properties Section (resizable height via unified Altium Blue slider)
@@ -3238,13 +3275,18 @@ class LcscToIntLibApp(ctk.CTk):
         self._set_busy(False)
         for widget in self.hits_frame.winfo_children():
             widget.destroy()
+        self._hit_row_buttons.clear()
 
         if not hits:
             self._hide_hits()
             self._set_status(f"No matches for '{keyword}'", STATUS_WARN)
             return
 
-        self.hits_frame.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="ew")
+        src_lbl = "User Contributed" if hits[0].source == "user_contributed" else "LCSC"
+        self.hits_hdr_lbl.configure(
+            text=f"Search Results ({len(hits)} {src_lbl}) — click any item to preview before downloading"
+        )
+        self.hits_container.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="ew")
         for idx, hit in enumerate(hits):
             bg = BG_PANEL if idx % 2 == 0 else BG_ROW_ALT
             if hit.source == "user_contributed":
@@ -3252,10 +3294,10 @@ class LcscToIntLibApp(ctk.CTk):
                 pkg_txt = hit.package or "No Footprint"
                 by_txt = f"by {hit.contributor}" if hit.contributor else ""
                 row_text = f" {badge}  {hit.title}   ({pkg_txt})   {by_txt}"
-                cmd = lambda h=hit: self._select_user_hit(h)
+                cmd = lambda h=hit, i=idx: self._select_user_hit(h, row_idx=i)
             else:
                 row_text = f" {hit.lcsc_id:<11}  {hit.title}   ({hit.package or '-'})"
-                cmd = lambda c=hit.lcsc_id: self._select_hit(c)
+                cmd = lambda c=hit.lcsc_id, i=idx: self._select_hit(c, row_idx=i)
             row_btn = ctk.CTkButton(
                 self.hits_frame,
                 text=row_text,
@@ -3263,26 +3305,45 @@ class LcscToIntLibApp(ctk.CTk):
                 height=24,
                 corner_radius=1,
                 fg_color=bg,
-                hover_color=ALTIUM_BLUE,
+                hover_color=ALTIUM_BLUE_HOVER,
                 text_color=TEXT_PRIMARY,
                 font=ctk.CTkFont(family=FONT_MONO, size=11),
                 command=cmd,
             )
             row_btn.grid(row=idx, column=0, pady=1, sticky="ew")
+            self._hit_row_buttons.append((row_btn, bg))
 
-        src_lbl = "User Contributed" if hits[0].source == "user_contributed" else "LCSC"
-        self._set_status(f"Found {len(hits)} {src_lbl} parts for '{keyword}'", TEXT_PRIMARY)
+        self._set_status(
+            f"Found {len(hits)} {src_lbl} parts for '{keyword}' — click an item to preview",
+            TEXT_PRIMARY,
+        )
 
-    def _select_hit(self, lcsc_id: str) -> None:
-        self._hide_hits()
-        self.search_var.set(lcsc_id)
+    def _highlight_hit_row(self, active_idx: int) -> None:
+        for i, (btn, default_bg) in enumerate(self._hit_row_buttons):
+            if not btn.winfo_exists():
+                continue
+            if i == active_idx:
+                btn.configure(fg_color=ALTIUM_BLUE, text_color="#FFFFFF")
+            else:
+                btn.configure(fg_color=default_bg, text_color=TEXT_PRIMARY)
+
+    def _select_hit(self, lcsc_id: str, row_idx: int | None = None) -> None:
+        if self._is_fetching:
+            self._cancel_active_fetch(silent=True)
+        if row_idx is not None:
+            self._highlight_hit_row(row_idx)
         self._last_auto_lcsc = lcsc_id
         self._start_fetch_lcsc(lcsc_id)
 
-    def _select_user_hit(self, hit: SearchHit) -> None:
-        self._hide_hits()
-        self.search_var.set(hit.title)
+    def _select_user_hit(self, hit: SearchHit, row_idx: int | None = None) -> None:
+        if self._is_fetching:
+            self._cancel_active_fetch(silent=True)
+        if row_idx is not None:
+            self._highlight_hit_row(row_idx)
         self._start_fetch_user_component(hit.uuid, label=hit.title)
+
+    def _hide_hits(self) -> None:
+        self.hits_container.grid_forget()
 
     def _start_fetch_user_component(self, component_uuid: str, label: str = "") -> None:
         self._fetch_seq += 1
@@ -3330,9 +3391,6 @@ class LcscToIntLibApp(ctk.CTk):
                     pass
 
         threading.Thread(target=worker, daemon=True).start()
-
-    def _hide_hits(self) -> None:
-        self.hits_frame.grid_forget()
 
     def _start_fetch_lcsc(self, lcsc_id: str) -> None:
         self._fetch_seq += 1
