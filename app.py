@@ -58,9 +58,12 @@ from lcsc_api import (
     ComponentBundle,
     FetchCancelledError,
     SearchHit,
+    extract_easyeda_uuid,
     extract_lcsc_id,
     fetch_component,
+    fetch_user_component,
     search_lcsc_keyword,
+    search_user_contributed,
 )
 from symbol_preview import render_symbol_preview
 from viewer3d import (
@@ -1015,7 +1018,44 @@ class LcscToIntLibApp(ctk.CTk):
 
         search_row = ctk.CTkFrame(search_body, fg_color="transparent")
         search_row.grid(row=0, column=0, padx=8, pady=7, sticky="ew")
-        search_row.grid_columnconfigure(0, weight=1)
+        search_row.grid_columnconfigure(2, weight=1)
+
+        self.search_source_var = ctk.StringVar(value="LCSC")
+        self.search_source_menu = ctk.CTkOptionMenu(
+            search_row,
+            variable=self.search_source_var,
+            values=["LCSC", "User Contributed"],
+            width=136,
+            height=28,
+            corner_radius=2,
+            fg_color=BG_BTN,
+            button_color=BG_HEADER,
+            button_hover_color=BG_BTN_HOVER,
+            dropdown_fg_color=BG_PANEL,
+            dropdown_hover_color=ALTIUM_BLUE,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_UI, size=11, weight="bold"),
+            command=self._on_search_source_changed,
+        )
+        self.search_source_menu.grid(row=0, column=0, padx=(0, 6))
+
+        self.uc_fp_only_var = ctk.BooleanVar(value=True)
+        self.uc_fp_only_chk = ctk.CTkCheckBox(
+            search_row,
+            text="FP Only",
+            variable=self.uc_fp_only_var,
+            width=72,
+            checkbox_width=15,
+            checkbox_height=15,
+            corner_radius=2,
+            border_width=1,
+            fg_color=ALTIUM_BLUE,
+            hover_color=ALTIUM_BLUE_HOVER,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(family=FONT_UI, size=10),
+            text_color=TEXT_SECONDARY,
+        )
+        # Shown only when 'User Contributed' source is selected
 
         self.search_var = ctk.StringVar()
         self.search_entry = ctk.CTkEntry(
@@ -1031,7 +1071,7 @@ class LcscToIntLibApp(ctk.CTk):
             placeholder_text_color=TEXT_MUTED,
             font=ctk.CTkFont(family=FONT_UI, size=12),
         )
-        self.search_entry.grid(row=0, column=0, padx=(0, 6), sticky="ew")
+        self.search_entry.grid(row=0, column=2, padx=(0, 6), sticky="ew")
         self.search_entry.bind("<Return>", lambda _e: self._start_search())
 
         self.paste_btn = ctk.CTkButton(
@@ -1048,7 +1088,7 @@ class LcscToIntLibApp(ctk.CTk):
             font=ctk.CTkFont(family=FONT_UI, size=11),
             command=self._paste_and_search,
         )
-        self.paste_btn.grid(row=0, column=1, padx=(0, 6))
+        self.paste_btn.grid(row=0, column=3, padx=(0, 6))
 
         self.search_btn = ctk.CTkButton(
             search_row,
@@ -1062,7 +1102,7 @@ class LcscToIntLibApp(ctk.CTk):
             font=ctk.CTkFont(family=FONT_UI, size=11, weight="bold"),
             command=self._on_search_or_cancel,
         )
-        self.search_btn.grid(row=0, column=2, padx=(0, 6))
+        self.search_btn.grid(row=0, column=4, padx=(0, 6))
 
         self.refresh_btn = ctk.CTkButton(
             search_row,
@@ -1078,7 +1118,7 @@ class LcscToIntLibApp(ctk.CTk):
             font=ctk.CTkFont(family=FONT_UI, size=14, weight="bold"),
             command=self._refresh_current_fetch,
         )
-        self.refresh_btn.grid(row=0, column=3)
+        self.refresh_btn.grid(row=0, column=5)
 
         self.hits_frame = ctk.CTkScrollableFrame(
             search_body,
@@ -3046,6 +3086,21 @@ class LcscToIntLibApp(ctk.CTk):
     # ------------------------------------------------------------------
     # Search & Fetch
     # ------------------------------------------------------------------
+    def _on_search_source_changed(self, value: str) -> None:
+        self._hide_hits()
+        if value == "User Contributed":
+            self.uc_fp_only_chk.grid(row=0, column=1, padx=(0, 6))
+            self.search_entry.configure(
+                placeholder_text="EasyEDA User Contributed keyword (e.g. ESP32, OLED, Relay) or UUID..."
+            )
+            self._set_status("Search source: EasyEDA User Contributed (community parts)", TEXT_SECONDARY)
+        else:
+            self.uc_fp_only_chk.grid_remove()
+            self.search_entry.configure(
+                placeholder_text="LCSC Part # (e.g. C465406), URL, or MPN..."
+            )
+            self._set_status("Search source: LCSC Official Catalog", TEXT_SECONDARY)
+
     def _on_search_or_cancel(self) -> None:
         if self._is_fetching:
             self._cancel_active_fetch()
@@ -3077,12 +3132,18 @@ class LcscToIntLibApp(ctk.CTk):
             self._cancel_active_fetch(silent=True)
         elif self.is_busy:
             return
+        if self.current_bundle is not None and self.current_bundle.meta.source == "user_contributed" and self.current_bundle.meta.easyeda_uuid:
+            self._start_fetch_user_component(
+                self.current_bundle.meta.easyeda_uuid,
+                label=self.current_bundle.meta.title,
+            )
+            return
         query = self.search_var.get().strip()
         if not query and self.current_bundle is not None:
             query = self.current_bundle.meta.lcsc_id
             self.search_var.set(query)
         if not query:
-            self._set_status("Enter an LCSC part # or paste one to refresh", STATUS_WARN)
+            self._set_status("Enter an LCSC part # or keyword to refresh", STATUS_WARN)
             return
         self._start_search()
 
@@ -3093,7 +3154,14 @@ class LcscToIntLibApp(ctk.CTk):
             return
         if self._is_fetching:
             self._cancel_active_fetch(silent=True)
+        uid = extract_easyeda_uuid(raw)
         cid = extract_lcsc_id(raw)
+        if uid and not cid:
+            self.search_source_var.set("User Contributed")
+            self._on_search_source_changed("User Contributed")
+            self.search_var.set(uid)
+            self._start_fetch_user_component(uid)
+            return
         self.search_var.set(cid or raw)
         self._start_search()
 
@@ -3104,7 +3172,19 @@ class LcscToIntLibApp(ctk.CTk):
             return
         query = self.search_var.get().strip()
         if not query:
-            self._set_status("Enter an LCSC part # or keyword", STATUS_WARN)
+            self._set_status("Enter a part #, keyword, or EasyEDA UUID", STATUS_WARN)
+            return
+
+        uid = extract_easyeda_uuid(query)
+        if uid:
+            self._hide_hits()
+            self.search_source_var.set("User Contributed")
+            self._on_search_source_changed("User Contributed")
+            self._start_fetch_user_component(uid)
+            return
+
+        if self.search_source_var.get() == "User Contributed":
+            self._start_user_keyword_search(query)
             return
 
         cid = extract_lcsc_id(query)
@@ -3120,7 +3200,7 @@ class LcscToIntLibApp(ctk.CTk):
         self._fetch_seq += 1
         seq = self._fetch_seq
         self._is_fetching = True
-        self._set_busy(True, f"Searching '{keyword}'...", fetching=True)
+        self._set_busy(True, f"Searching LCSC for '{keyword}'...", fetching=True)
 
         def worker() -> None:
             try:
@@ -3128,6 +3208,25 @@ class LcscToIntLibApp(ctk.CTk):
                 self.after(0, lambda s=seq, h=hits: self._on_keyword_hits(s, keyword, h))
             except Exception as exc:
                 err_msg = f"Search failed: {exc}"
+                self.after(0, lambda s=seq, m=err_msg: self._on_fetch_error(s, m))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _start_user_keyword_search(self, keyword: str) -> None:
+        self._fetch_seq += 1
+        seq = self._fetch_seq
+        fp_only = bool(self.uc_fp_only_var.get())
+        self._is_fetching = True
+        self._set_busy(True, f"Searching EasyEDA User Contributed for '{keyword}'...", fetching=True)
+
+        def worker() -> None:
+            try:
+                hits = search_user_contributed(
+                    keyword, limit=25, only_with_footprint=fp_only
+                )
+                self.after(0, lambda s=seq, h=hits: self._on_keyword_hits(s, keyword, h))
+            except Exception as exc:
+                err_msg = f"User Contributed search failed: {exc}"
                 self.after(0, lambda s=seq, m=err_msg: self._on_fetch_error(s, m))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -3148,9 +3247,18 @@ class LcscToIntLibApp(ctk.CTk):
         self.hits_frame.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="ew")
         for idx, hit in enumerate(hits):
             bg = BG_PANEL if idx % 2 == 0 else BG_ROW_ALT
+            if hit.source == "user_contributed":
+                badge = "[FP] " if hit.has_footprint else "[Sym]"
+                pkg_txt = hit.package or "No Footprint"
+                by_txt = f"by {hit.contributor}" if hit.contributor else ""
+                row_text = f" {badge}  {hit.title}   ({pkg_txt})   {by_txt}"
+                cmd = lambda h=hit: self._select_user_hit(h)
+            else:
+                row_text = f" {hit.lcsc_id:<11}  {hit.title}   ({hit.package or '-'})"
+                cmd = lambda c=hit.lcsc_id: self._select_hit(c)
             row_btn = ctk.CTkButton(
                 self.hits_frame,
-                text=f" {hit.lcsc_id:<11}  {hit.title}   ({hit.package or '-'})",
+                text=row_text,
                 anchor="w",
                 height=24,
                 corner_radius=1,
@@ -3158,17 +3266,70 @@ class LcscToIntLibApp(ctk.CTk):
                 hover_color=ALTIUM_BLUE,
                 text_color=TEXT_PRIMARY,
                 font=ctk.CTkFont(family=FONT_MONO, size=11),
-                command=lambda c=hit.lcsc_id: self._select_hit(c),
+                command=cmd,
             )
             row_btn.grid(row=idx, column=0, pady=1, sticky="ew")
 
-        self._set_status(f"Found {len(hits)} parts for '{keyword}'", TEXT_PRIMARY)
+        src_lbl = "User Contributed" if hits[0].source == "user_contributed" else "LCSC"
+        self._set_status(f"Found {len(hits)} {src_lbl} parts for '{keyword}'", TEXT_PRIMARY)
 
     def _select_hit(self, lcsc_id: str) -> None:
         self._hide_hits()
         self.search_var.set(lcsc_id)
         self._last_auto_lcsc = lcsc_id
         self._start_fetch_lcsc(lcsc_id)
+
+    def _select_user_hit(self, hit: SearchHit) -> None:
+        self._hide_hits()
+        self.search_var.set(hit.title)
+        self._start_fetch_user_component(hit.uuid, label=hit.title)
+
+    def _start_fetch_user_component(self, component_uuid: str, label: str = "") -> None:
+        self._fetch_seq += 1
+        seq = self._fetch_seq
+        cancel_ev = threading.Event()
+        http_sess = requests.Session()
+        self._active_cancel_event = cancel_ev
+        self._active_http_session = http_sess
+        self._is_fetching = True
+        disp = label or component_uuid[:10]
+        self._set_busy(True, f"Fetching '{disp}' from EasyEDA User Contributed...", fetching=True)
+        self.download_btn.configure(state="disabled")
+        self.rot_z_var.set("0°")
+
+        def worker() -> None:
+            try:
+                bundle = fetch_user_component(
+                    component_uuid,
+                    fetch_step=True,
+                    fetch_thumb=True,
+                    session=http_sess,
+                    cancel_event=cancel_ev,
+                )
+                if cancel_ev.is_set():
+                    return
+                metrics = (
+                    inspect_step_metrics(bundle.step_bytes, bundle.step_filename)
+                    if bundle.step_bytes
+                    else None
+                )
+                if cancel_ev.is_set():
+                    return
+                self.after(0, lambda s=seq, b=bundle, m=metrics: self._on_component_loaded(b, m, seq=s))
+            except FetchCancelledError:
+                return
+            except Exception as exc:
+                if cancel_ev.is_set():
+                    return
+                err_msg = str(exc)
+                self.after(0, lambda s=seq, m=err_msg: self._on_fetch_error(s, m))
+            finally:
+                try:
+                    http_sess.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _hide_hits(self) -> None:
         self.hits_frame.grid_forget()
@@ -3248,12 +3409,17 @@ class LcscToIntLibApp(ctk.CTk):
         self._prop_labels["mpn"].configure(text=f"{meta.mpn or '—'}   •   {pkg}")
 
         supply_parts = []
-        if meta.unit_price_usd is not None:
-            supply_parts.append(f"${meta.unit_price_usd:.4f} USD")
-        if meta.stock_qty is not None:
-            supply_parts.append(f"{meta.stock_qty:,} in stock")
-        if meta.jlcpcb_class:
-            supply_parts.append(meta.jlcpcb_class)
+        if meta.source == "user_contributed":
+            supply_parts.append(f"User Contributed (by {meta.contributor or 'Community'})")
+            if not meta.has_footprint:
+                supply_parts.append("Symbol Only — No PCB Footprint")
+        else:
+            if meta.unit_price_usd is not None:
+                supply_parts.append(f"${meta.unit_price_usd:.4f} USD")
+            if meta.stock_qty is not None:
+                supply_parts.append(f"{meta.stock_qty:,} in stock")
+            if meta.jlcpcb_class:
+                supply_parts.append(meta.jlcpcb_class)
         self._prop_labels["supply"].configure(
             text="   •   ".join(supply_parts) if supply_parts else "—"
         )
@@ -3314,7 +3480,10 @@ class LcscToIntLibApp(ctk.CTk):
             )
 
         self.btn_datasheet.configure(state="normal" if meta.datasheet_url else "disabled")
-        self.btn_lcsc.configure(state="normal" if meta.lcsc_url else "disabled")
+        self.btn_lcsc.configure(
+            text="EasyEDA" if meta.source == "user_contributed" else "LCSC",
+            state="normal" if meta.lcsc_url else "disabled",
+        )
 
         out_name = suggested_intlib_filename(meta.title or meta.mpn, meta.lcsc_id)
         self.download_btn.configure(state="normal", text=f"Download  {out_name}")

@@ -885,23 +885,34 @@ def _attach_symbol_metadata(
         fallback=symbol_display_name,
     )
 
+    is_real_lcsc = bool(re.fullmatch(r"C\d{4,10}", str(meta.lcsc_id or ""), re.IGNORECASE))
     bom_params: list[tuple[str, str]] = [
         ("Value", _sanitize_cp1252(smart_value)),
-        # Standard BOM / JLCPCB columns
-        ("LCSC Part #", meta.lcsc_id),
         ("Manufacturer", clean_mfr),
         ("Manufacturer Part Number", clean_mpn),
-        # Altium ActiveBOM & Native Supplier Link parameters
-        ("Manufacturer 1", clean_mfr),
-        ("Manufacturer Part Number 1", clean_mpn),
-        ("Supplier 1", "LCSC"),
-        ("Supplier Part Number 1", meta.lcsc_id),
     ]
-    if meta.unit_price_usd is not None:
-        bom_params.append(("Supplier Currency 1", "USD"))
-        bom_params.append(("Supplier Unit Price 1", f"{meta.unit_price_usd:.4f}"))
-    if meta.stock_qty is not None:
-        bom_params.append(("Supplier Stock 1", str(meta.stock_qty)))
+    if is_real_lcsc:
+        bom_params.extend(
+            [
+                # Standard BOM / JLCPCB columns
+                ("LCSC Part #", meta.lcsc_id),
+                # Altium ActiveBOM & Native Supplier Link parameters
+                ("Manufacturer 1", clean_mfr),
+                ("Manufacturer Part Number 1", clean_mpn),
+                ("Supplier 1", "LCSC"),
+                ("Supplier Part Number 1", meta.lcsc_id),
+            ]
+        )
+        if meta.unit_price_usd is not None:
+            bom_params.append(("Supplier Currency 1", "USD"))
+            bom_params.append(("Supplier Unit Price 1", f"{meta.unit_price_usd:.4f}"))
+        if meta.stock_qty is not None:
+            bom_params.append(("Supplier Stock 1", str(meta.stock_qty)))
+    if getattr(meta, "source", "lcsc") == "user_contributed":
+        if getattr(meta, "contributor", ""):
+            bom_params.append(("EasyEDA Contributor", _sanitize_cp1252(meta.contributor)))
+        if getattr(meta, "easyeda_uuid", ""):
+            bom_params.append(("EasyEDA UUID", _sanitize_cp1252(meta.easyeda_uuid)))
 
     bom_params.extend(
         [
@@ -910,7 +921,7 @@ def _attach_symbol_metadata(
             ("JLCPCB Part Class", _sanitize_cp1252(meta.jlcpcb_class)),
             ("Symbol Source", _sanitize_cp1252(symbol_source_label)),
             ("Datasheet", clean_ds_url),
-            ("LCSC URL", clean_lcsc_url),
+            ("LCSC URL" if is_real_lcsc else "EasyEDA URL", clean_lcsc_url),
         ]
     )
 
@@ -921,7 +932,12 @@ def _attach_symbol_metadata(
         bom_params.append((f"ComponentLink{link_idx}URL", clean_ds_url))
         link_idx += 1
     if clean_lcsc_url:
-        bom_params.append((f"ComponentLink{link_idx}Description", f"LCSC Product ({meta.lcsc_id})"))
+        link_desc = (
+            f"LCSC Product ({meta.lcsc_id})"
+            if is_real_lcsc
+            else f"EasyEDA User Contributed ({meta.contributor or 'Community'})"
+        )
+        bom_params.append((f"ComponentLink{link_idx}Description", _sanitize_cp1252(link_desc)))
         bom_params.append((f"ComponentLink{link_idx}URL", clean_lcsc_url))
         link_idx += 1
 

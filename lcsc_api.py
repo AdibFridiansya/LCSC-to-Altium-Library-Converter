@@ -21,6 +21,7 @@ HEADERS = {
 }
 
 LCSC_ID_REGEX = re.compile(r"(?:^|[^A-Za-z0-9])(C\d{4,10})(?:$|[^A-Za-z0-9])", re.IGNORECASE)
+EASYEDA_UUID_REGEX = re.compile(r"(?:^|[^0-9a-fA-F])([0-9a-f]{32})(?:$|[^0-9a-fA-F])", re.IGNORECASE)
 STEP_DOWNLOAD_BASE = "https://modules.easyeda.com/qAxj6KHrDKw4blvCG8QJPs7Y"
 
 
@@ -43,6 +44,10 @@ class ComponentMetadata:
     stock_qty: int | None = None
     has_3d_uuid: str | None = None
     model_3d_title: str = ""
+    source: str = "lcsc"  # "lcsc" | "user_contributed"
+    contributor: str = ""
+    easyeda_uuid: str = ""
+    has_footprint: bool = True
 
 
 @dataclass
@@ -62,6 +67,23 @@ class SearchHit:
     package: str
     manufacturer: str
     description: str
+    source: str = "lcsc"  # "lcsc" | "user_contributed"
+    uuid: str = ""
+    contributor: str = ""
+    has_footprint: bool = True
+
+
+def extract_easyeda_uuid(text: str) -> str | None:
+    """Extract a 32-hex EasyEDA component UUID from raw text or an EasyEDA URL."""
+    if not text:
+        return None
+    cleaned = text.strip()
+    if re.fullmatch(r"[0-9a-f]{32}", cleaned, re.IGNORECASE):
+        return cleaned.lower()
+    m = EASYEDA_UUID_REGEX.search(cleaned)
+    if m:
+        return m.group(1).lower()
+    return None
 
 
 def extract_lcsc_id(text: str) -> str | None:
@@ -537,3 +559,275 @@ def search_lcsc_keyword(keyword: str, limit: int = 12) -> list[SearchHit]:
         if len(hits) >= limit:
             break
     return hits
+
+
+def search_user_contributed(
+    keyword: str,
+    limit: int = 25,
+    *,
+    only_with_footprint: bool = True,
+) -> list[SearchHit]:
+    """Search EasyEDA community User Contributed components by keyword."""
+    query = keyword.strip()
+    if not query:
+        return []
+    url = "https://easyeda.com/api/components/search"
+    payload = {
+        "type": 3,
+        "doctype[]": 2,
+        "wd": query,
+        "returnListStyle": "classifyarr",
+        "uid": "user",
+        "version": "6.4.19.5",
+    }
+    resp = requests.post(url, data=payload, headers=HEADERS, timeout=(6, 18))
+    resp.raise_for_status()
+    data = resp.json()
+    res = data.get("result") or {}
+    lists = res.get("lists") or {}
+    raw_items: list[dict[str, Any]] = []
+    if isinstance(lists, dict):
+        user_list = lists.get("user")
+        if isinstance(user_list, list):
+            raw_items.extend(user_list)
+    elif isinstance(lists, list):
+        raw_items.extend(lists)
+
+    with_fp: list[SearchHit] = []
+    sym_only: list[SearchHit] = []
+    seen_uuids: set[str] = set()
+
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        uuid_val = _clean_text(item.get("uuid")).lower()
+        if not uuid_val or uuid_val in seen_uuids:
+            continue
+        seen_uuids.add(uuid_val)
+
+        ds = item.get("dataStr") if isinstance(item.get("dataStr"), dict) else {}
+        hd = ds.get("head") if isinstance(ds.get("head"), dict) else {}
+        cp = hd.get("c_para") if isinstance(hd.get("c_para"), dict) else {}
+
+        has_fp = bool(_clean_text(hd.get("puuid")))
+        pkg_name = _clean_text(cp.get("package") or "")
+        owner = item.get("owner") if isinstance(item.get("owner"), dict) else {}
+        contributor = _clean_text(owner.get("nickname") or owner.get("username") or "Community")
+
+        lcsc_obj = item.get("lcsc") or item.get("szlcsc") or {}
+        cid = _clean_text(
+            (lcsc_obj.get("number") if isinstance(lcsc_obj, dict) else "")
+            or cp.get("Supplier Part")
+            or ""
+        )
+        cid = extract_lcsc_id(cid) or ""
+
+        raw_title = _clean_text(item.get("title") or cp.get("name") or uuid_val[:10])
+        clean_title = _strip_cjk_parenthetical(raw_title) or raw_title
+
+        hit = SearchHit(
+            lcsc_id=cid,
+            title=clean_title,
+            package=pkg_name,
+            manufacturer=_clean_text(cp.get("Manufacturer") or ""),
+            description=_clean_text(item.get("description") or ""),
+            source="user_contributed",
+            uuid=uuid_val,
+            contributor=contributor,
+            has_footprint=has_fp,
+        )
+        if has_fp:
+            with_fp.append(hit)
+        else:
+            sym_only.append(hit)
+
+    if only_with_footprint:
+        combined = with_fp if with_fp else sym_only
+    else:
+        combined = with_fp + sym_only
+    return combined[:limit]
+
+
+def fetch_user_component(
+    component_uuid: str,
+    *,
+    fetch_step: bool = True,
+    fetch_thumb: bool = True,
+    cancel_event: threading.Event | None = None,
+    session: requests.Session | None = None,
+) -> ComponentBundle:
+    """Fetch an EasyEDA User Contributed component by UUID, including footprint and 3D STEP."""
+    uid = extract_easyeda_uuid(component_uuid)
+    if not uid:
+        raise ValueError(f"Invalid EasyEDA component UUID: {component_uuid!r}")
+
+    own_session = session is None
+    if session is None:
+        session = requests.Session()
+    session.headers.update(HEADERS)
+
+    def _check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise FetchCancelledError("Fetch cancelled by user.")
+
+    _check_cancel()
+    url = f"https://easyeda.com/api/components/{uid}?version=6.4.19.5"
+    resp = session.get(url, timeout=(6, 15))
+    _check_cancel()
+    resp.raise_for_status()
+    payload = resp.json()
+    result = payload.get("result")
+    if not isinstance(result, dict) or not result.get("dataStr"):
+        raise ValueError(f"EasyEDA User Contributed component '{uid}' not found or has no symbol data.")
+
+    data_str = result.get("dataStr")
+    if isinstance(data_str, str):
+        try:
+            data_str = json.loads(data_str)
+            result["dataStr"] = data_str
+        except Exception:
+            data_str = {}
+    head = (data_str.get("head") or {}) if isinstance(data_str, dict) else {}
+    c_para = head.get("c_para") if isinstance(head.get("c_para"), dict) else {}
+
+    pkg_detail = result.get("packageDetail")
+    if not isinstance(pkg_detail, dict):
+        # Fallback: fetch linked footprint directly via head.puuid if available
+        puuid = _clean_text(head.get("puuid"))
+        if puuid and extract_easyeda_uuid(puuid):
+            _check_cancel()
+            try:
+                pr = session.get(
+                    f"https://easyeda.com/api/components/{puuid}?version=6.4.19.5",
+                    timeout=(5, 10),
+                )
+                if pr.status_code == 200:
+                    p_res = pr.json().get("result")
+                    if isinstance(p_res, dict) and p_res.get("dataStr"):
+                        pkg_detail = p_res
+                        result["packageDetail"] = p_res
+            except Exception:
+                pass
+
+    has_fp = isinstance(pkg_detail, dict) and bool(pkg_detail.get("dataStr"))
+
+    owner = result.get("owner") if isinstance(result.get("owner"), dict) else {}
+    contributor = _strip_cjk_parenthetical(
+        _clean_text(owner.get("nickname") or owner.get("username") or "Community")
+    ) or _clean_text(owner.get("username") or "Community")
+
+    raw_title = _clean_text(result.get("title") or c_para.get("name") or uid[:10])
+    clean_title = _strip_cjk_parenthetical(raw_title) or raw_title
+    mpn = _strip_cjk_parenthetical(
+        _clean_text(c_para.get("Manufacturer Part") or c_para.get("name") or clean_title)
+    ) or clean_title
+    manufacturer = _strip_cjk_parenthetical(_clean_text(c_para.get("Manufacturer") or ""))
+
+    package_name = _clean_text(
+        (pkg_detail.get("title") if isinstance(pkg_detail, dict) else "")
+        or c_para.get("package")
+        or ""
+    )
+    prefix = _clean_text(c_para.get("pre") or "U?")
+    if not prefix.endswith("?"):
+        prefix = f"{prefix}?"
+
+    # Check if this community part also happens to reference an LCSC Part #
+    lcsc_obj = result.get("lcsc") or result.get("szlcsc") or {}
+    opt_lcsc = _clean_text(
+        (lcsc_obj.get("number") if isinstance(lcsc_obj, dict) else "")
+        or c_para.get("Supplier Part")
+        or ""
+    )
+    opt_lcsc = extract_lcsc_id(opt_lcsc) or ""
+
+    raw_desc = _strip_cjk_parenthetical(_clean_text(result.get("description") or ""))
+    desc_parts: list[str] = []
+    if raw_desc:
+        desc_parts.append(raw_desc)
+    elif package_name:
+        desc_parts.append(f"{clean_title} ({package_name})")
+    else:
+        desc_parts.append(clean_title)
+    desc_parts.append(f"EasyEDA User Contributed by {contributor}")
+    if opt_lcsc:
+        desc_parts.append(f"LCSC Part #: {opt_lcsc}")
+    description = " | ".join(desc_parts)
+
+    thumb_url = _normalize_url(_clean_text(result.get("thumb") or ""))
+    if not thumb_url and isinstance(pkg_detail, dict):
+        thumb_url = _normalize_url(_clean_text(pkg_detail.get("thumb") or ""))
+
+    easyeda_url = f"https://easyeda.com/component/{uid}"
+    uuid_3d, model_title = _extract_3d_uuid_from_package(pkg_detail) if has_fp else (None, "")
+
+    meta = ComponentMetadata(
+        lcsc_id=opt_lcsc or f"EASYEDA-{uid[:8].upper()}",
+        title=clean_title,
+        mpn=mpn,
+        manufacturer=manufacturer,
+        package_name=package_name or ("No Footprint" if not has_fp else "CUSTOM"),
+        description=description,
+        prefix=prefix,
+        datasheet_url=_normalize_url(_clean_text(c_para.get("link") or "")),
+        lcsc_url=easyeda_url,
+        thumb_url=thumb_url,
+        category="User Contributed",
+        packaging=package_name,
+        jlcpcb_class="",
+        unit_price_usd=None,
+        stock_qty=None,
+        has_3d_uuid=uuid_3d,
+        model_3d_title=model_title or package_name or clean_title,
+        source="user_contributed",
+        contributor=contributor,
+        easyeda_uuid=uid,
+        has_footprint=has_fp,
+    )
+
+    bundle = ComponentBundle(meta=meta, raw_result=result)
+    if not has_fp:
+        bundle.warnings.append("This User Contributed component has no PCB footprint attached (Symbol Only).")
+
+    _check_cancel()
+    if fetch_step and uuid_3d:
+        step_url = f"{STEP_DOWNLOAD_BASE}/{uuid_3d}"
+        try:
+            sr = session.get(step_url, timeout=(6, 18))
+            _check_cancel()
+            if sr.status_code == 200 and len(sr.content) > 64:
+                if b"ISO-10303-21" in sr.content[:256]:
+                    safe_stem = re.sub(
+                        r"[^A-Za-z0-9._-]+", "_", meta.model_3d_title or uid[:8]
+                    ).strip("_")
+                    bundle.step_bytes = sr.content
+                    bundle.step_filename = f"{safe_stem or uid[:8]}.step"
+                else:
+                    bundle.warnings.append(
+                        "EasyEDA server did not return a valid STEP file for this 3D model UUID."
+                    )
+            else:
+                bundle.warnings.append(
+                    f"3D STEP model unavailable on server (HTTP {sr.status_code})."
+                )
+        except FetchCancelledError:
+            raise
+        except Exception as exc:
+            bundle.warnings.append(f"Failed to download 3D STEP model: {exc}")
+
+    _check_cancel()
+    if fetch_thumb and thumb_url:
+        try:
+            tr = session.get(thumb_url, timeout=(4, 6))
+            if tr.status_code == 200 and len(tr.content) > 100:
+                bundle.thumb_bytes = tr.content
+        except Exception:
+            pass
+
+    if own_session:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+    return bundle
