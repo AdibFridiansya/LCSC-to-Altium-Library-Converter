@@ -1007,7 +1007,101 @@ class LcscToIntLibApp(ctk.CTk):
     # ==================================================================
     # TAB 1: SEARCH & SINGLE .IntLib DOWNLOAD + 3D/2D SPLIT PREVIEW
     # ==================================================================
-    def _build_search_page(self, parent: ctk.CTkFrame) -> None:
+    def _build_search_page(self, page_host: ctk.CTkFrame) -> None:
+        page_host.grid_columnconfigure(0, weight=1)
+        page_host.grid_columnconfigure(1, weight=0)
+        page_host.grid_rowconfigure(0, weight=1)
+
+        # Ensure Altium dark scrollbar style is ready before creating main page scrollbar
+        _sb_style = ttk.Style(self)
+        try:
+            _sb_style.theme_use("clam")
+        except Exception:
+            pass
+        _sb_style.configure(
+            "Altium.Vertical.TScrollbar",
+            background=BG_BTN,
+            troughcolor=BG_INPUT,
+            bordercolor=BG_INPUT,
+            lightcolor=BG_BTN,
+            darkcolor=BG_BTN,
+            arrowcolor=TEXT_SECONDARY,
+            relief="flat",
+        )
+        _sb_style.map(
+            "Altium.Vertical.TScrollbar",
+            background=[("active", ALTIUM_BLUE)],
+        )
+
+        self.search_canvas = tk.Canvas(
+            page_host,
+            bg=BG_WINDOW,
+            bd=0,
+            highlightthickness=0,
+            yscrollincrement=24,
+        )
+        self.search_canvas.grid(row=0, column=0, sticky="nsew")
+
+        self.search_vscroll = ttk.Scrollbar(
+            page_host,
+            orient="vertical",
+            command=self.search_canvas.yview,
+            style="Altium.Vertical.TScrollbar",
+        )
+        self.search_vscroll.grid(row=0, column=1, sticky="ns")
+        self.search_canvas.configure(yscrollcommand=self.search_vscroll.set)
+
+        self.search_content = ctk.CTkFrame(
+            self.search_canvas,
+            fg_color=BG_WINDOW,
+            corner_radius=0,
+        )
+        self._search_canvas_win = self.search_canvas.create_window(
+            (0, 0),
+            window=self.search_content,
+            anchor="nw",
+        )
+
+        def _sync_search_scroll(_event=None) -> None:
+            cw = self.search_canvas.winfo_width()
+            ch = self.search_canvas.winfo_height()
+            if cw <= 1 or ch <= 1:
+                return
+            req_h = self.search_content.winfo_reqheight()
+            target_h = max(ch, req_h)
+            self.search_canvas.itemconfigure(self._search_canvas_win, width=cw, height=target_h)
+            self.search_canvas.configure(scrollregion=(0, 0, cw, target_h))
+            # If content fits inside viewport, reset scroll to top cleanly
+            if req_h <= ch:
+                self.search_canvas.yview_moveto(0.0)
+
+        self._sync_search_scroll = _sync_search_scroll
+        self.search_canvas.bind("<Configure>", _sync_search_scroll)
+        self.search_content.bind("<Configure>", _sync_search_scroll)
+
+        def _on_search_wheel(event) -> None:
+            if self._active_tab != "search":
+                return
+            # Let inner scrollable/zoomable widgets handle their own mousewheel
+            cur = event.widget
+            inner_targets = (
+                getattr(self, "hits_tree", None),
+                getattr(self, "history_scroll", None),
+                getattr(self, "preview_pane", None),
+            )
+            while cur is not None:
+                if cur in inner_targets:
+                    return
+                cur = getattr(cur, "master", None)
+            # Only scroll main page if content is actually taller than the canvas viewport
+            if self.search_content.winfo_reqheight() <= self.search_canvas.winfo_height() + 2:
+                return
+            delta = -1 if event.delta > 0 else 1
+            self.search_canvas.yview_scroll(delta * 2, "units")
+
+        self.bind_all("<MouseWheel>", _on_search_wheel, add="+")
+
+        parent = self.search_content
         parent.grid_columnconfigure(0, weight=1)
         parent.grid_rowconfigure(0, weight=0)  # Search (pinned)
         parent.grid_rowconfigure(1, weight=0)  # Component Properties (resizable via Altium slider)
@@ -1941,6 +2035,7 @@ class LcscToIntLibApp(ctk.CTk):
 
         self.history_scroll = ctk.CTkScrollableFrame(
             hist_body,
+            height=130,
             fg_color=BG_INPUT,
             corner_radius=0,
         )
@@ -2667,6 +2762,8 @@ class LcscToIntLibApp(ctk.CTk):
             self.ds_dir_row.grid(row=1, column=0, padx=8, pady=(0, 5), sticky="ew")
         else:
             self.ds_dir_row.grid_remove()
+        if hasattr(self, "_sync_search_scroll"):
+            self.after_idle(self._sync_search_scroll)
 
     def _on_toggle_save_datasheet(self) -> None:
         self.cfg["save_datasheet"] = bool(self.save_datasheet_var.get())
@@ -3803,6 +3900,8 @@ class LcscToIntLibApp(ctk.CTk):
 
     def _hide_hits(self) -> None:
         self.hits_container.grid_forget()
+        if hasattr(self, "_sync_search_scroll"):
+            self.after_idle(self._sync_search_scroll)
 
     def _start_fetch_user_component(self, component_uuid: str, label: str = "") -> None:
         self._fetch_seq += 1
