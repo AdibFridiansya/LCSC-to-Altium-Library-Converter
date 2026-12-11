@@ -153,6 +153,8 @@ def _load_config() -> dict:
         "auto_celestial": True,
         "preview_pane_width": 295,
         "sym_card_width": 244,
+        "comp_panel_height": 240,
+        "int_src_height": 230,
     }
 
 
@@ -494,6 +496,8 @@ class LcscToIntLibApp(ctk.CTk):
         self._closing = False
         self._preview_pane_width = max(190, min(540, int(self.cfg.get("preview_pane_width", 295))))
         self._sym_card_width = max(224, min(420, int(self.cfg.get("sym_card_width", 244))))
+        self._comp_panel_height = max(232, min(380, int(self.cfg.get("comp_panel_height", 240))))
+        self._int_src_height = max(140, min(420, int(self.cfg.get("int_src_height", 230))))
         self._sym_resize_after_id: str | None = None
         self._catalog_entries: list[CelestialCatalogEntry] | None = None
         self.is_busy = False
@@ -737,6 +741,119 @@ class LcscToIntLibApp(ctk.CTk):
             w.bind("<ButtonRelease-1>", on_up)
         return sash
 
+    def _make_v_drag_sash(
+        self,
+        parent: ctk.CTkBaseClass,
+        *,
+        get_height,
+        get_bounds,
+        on_commit,
+        invert: bool = False,
+    ) -> tk.Frame:
+        """Altium-style draggable horizontal splitter (vertical resize) matching _make_drag_sash.
+
+        Uses the exact same 1px hairline -> Altium Blue hover -> 3px #1C97EA ghost guide bar
+        so every vertical and horizontal slider across the app looks and feels 100% consistent.
+        """
+        sash = tk.Frame(parent, bg=BG_WINDOW, height=6, cursor="sb_v_double_arrow")
+        hairline = tk.Frame(sash, bg=BORDER_PANEL, height=1, cursor="sb_v_double_arrow")
+        hairline.place(relx=0.01, rely=0.5, relwidth=0.98, anchor="w")
+
+        state: dict = {
+            "dragging": False,
+            "y_press": 0,
+            "start_h": 0,
+            "scale": 1.0,
+            "min_h": 140,
+            "max_h": 420,
+            "target_h": 220,
+            "base_sash_y": 0,
+            "ghost": None,
+        }
+
+        def set_highlight(active: bool, dragging: bool = False) -> None:
+            if dragging:
+                sash.configure(bg="#2B4B66")
+                hairline.configure(bg=ALTIUM_BLUE_HOVER, height=2)
+            elif active:
+                sash.configure(bg="#263B4D")
+                hairline.configure(bg=ALTIUM_BLUE, height=2)
+            else:
+                sash.configure(bg=BG_WINDOW)
+                hairline.configure(bg=BORDER_PANEL, height=1)
+
+        def on_enter(_e) -> None:
+            if not state["dragging"]:
+                set_highlight(True)
+
+        def on_leave(_e) -> None:
+            if not state["dragging"]:
+                set_highlight(False)
+
+        def on_press(e) -> None:
+            min_h, max_h = get_bounds()
+            start_h = int(get_height())
+            dpi_scale = float(self._get_window_scaling() or 1.0)
+            state.update(
+                dragging=True,
+                y_press=e.y_root,
+                start_h=start_h,
+                scale=dpi_scale,
+                min_h=min_h,
+                max_h=max(min_h, max_h),
+                target_h=max(min_h, min(max_h, start_h)),
+                base_sash_y=sash.winfo_y(),
+            )
+            set_highlight(True, dragging=True)
+
+            ghost = tk.Frame(parent, bg=ALTIUM_BLUE_HOVER, height=3)
+            ghost_w = max(80, sash.winfo_width())
+            ghost_x = sash.winfo_x()
+            ghost.place(x=ghost_x, y=state["base_sash_y"] + 1, width=ghost_w, height=3)
+            ghost.lift()
+            state["ghost"] = ghost
+
+        def on_motion(e) -> None:
+            if not state["dragging"]:
+                return
+            dpi_scale = state.get("scale", 1.0)
+            dy_logical = int(round((e.y_root - state["y_press"]) / dpi_scale))
+            raw_h = (state["start_h"] - dy_logical) if invert else (state["start_h"] + dy_logical)
+            clamped_h = max(state["min_h"], min(state["max_h"], raw_h))
+            state["target_h"] = clamped_h
+            actual_dy_logical = (state["start_h"] - clamped_h) if invert else (clamped_h - state["start_h"])
+            clamped_dy_phys = int(round(actual_dy_logical * dpi_scale))
+            ghost = state.get("ghost")
+            if ghost is not None:
+                ghost.place(
+                    x=sash.winfo_x(),
+                    y=state["base_sash_y"] + clamped_dy_phys + 1,
+                    width=max(80, sash.winfo_width()),
+                    height=3,
+                )
+                ghost.lift()
+
+        def on_up(_e) -> None:
+            if not state["dragging"]:
+                return
+            state["dragging"] = False
+            ghost = state.pop("ghost", None)
+            if ghost is not None:
+                try:
+                    ghost.destroy()
+                except Exception:
+                    pass
+            set_highlight(False)
+            on_commit(int(state["target_h"]))
+
+        for w in (sash, hairline):
+            w.bind("<Enter>", on_enter)
+            w.bind("<Leave>", on_leave)
+            w.bind("<ButtonPress-1>", on_press)
+            w.bind("<B1-Motion>", on_motion)
+            w.bind("<ButtonRelease-1>", on_up)
+        return sash
+
     # ------------------------------------------------------------------
     # Altium Panel Section Helper
     # ------------------------------------------------------------------
@@ -884,8 +1001,12 @@ class LcscToIntLibApp(ctk.CTk):
     # ==================================================================
     def _build_search_page(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
-        parent.grid_rowconfigure(0, weight=0)
-        parent.grid_rowconfigure(1, weight=1)
+        parent.grid_rowconfigure(0, weight=0)  # Search (pinned)
+        parent.grid_rowconfigure(1, weight=0)  # Component Properties (resizable via Altium slider)
+        parent.grid_rowconfigure(2, weight=0)  # Vertical Altium Blue slider 1
+        parent.grid_rowconfigure(3, weight=0)  # Export (natural height — never clipped!)
+        parent.grid_rowconfigure(4, weight=0)  # Vertical Altium Blue slider 2
+        parent.grid_rowconfigure(5, weight=1)  # Recent Exports & 3D Preview (fills remaining height)
 
         # 1. Search Bar Section (pinned cleanly at top — never clipped by vertical splitter)
         search_outer, search_body = self._make_section(parent, "Search")
@@ -969,39 +1090,12 @@ class LcscToIntLibApp(ctk.CTk):
         )
         self.hits_frame.grid_columnconfigure(0, weight=1)
 
-        # 3-pane vertical resizable splitter (Component Properties  ↕  Export  ↕  Recent Exports & 3D)
-        self.search_vpaned = tk.PanedWindow(
-            parent,
-            orient="vertical",
-            bg=BG_WINDOW,
-            sashwidth=5,
-            sashrelief="flat",
-            sashpad=0,
-            bd=0,
-            sashcursor="sb_v_double_arrow",
-            opaqueresize=False,
-        )
-        self.search_vpaned.grid(row=1, column=0, sticky="nsew")
-
-        self.comp_pane = ctk.CTkFrame(self.search_vpaned, fg_color=BG_WINDOW, corner_radius=0)
-        self.comp_pane.grid_columnconfigure(0, weight=1)
-        self.comp_pane.grid_rowconfigure(0, weight=1)
-
-        self.exp_pane = ctk.CTkFrame(self.search_vpaned, fg_color=BG_WINDOW, corner_radius=0)
-        self.exp_pane.grid_columnconfigure(0, weight=1)
-        self.exp_pane.grid_rowconfigure(0, weight=1)
-
-        bottom_pane = ctk.CTkFrame(self.search_vpaned, fg_color=BG_WINDOW, corner_radius=0)
-        bottom_pane.grid_columnconfigure(0, weight=1)
-        bottom_pane.grid_rowconfigure(0, weight=1)
-
-        self.search_vpaned.add(self.comp_pane, minsize=215, stretch="never")
-        self.search_vpaned.add(self.exp_pane, minsize=142, stretch="never")
-        self.search_vpaned.add(bottom_pane, minsize=120, stretch="always")
-
-        # 2. Component Properties Section
-        comp_outer, comp_body = self._make_section(self.comp_pane, "Component Properties")
-        comp_outer.grid(row=0, column=0, padx=8, pady=(2, 2), sticky="nsew")
+        # 2. Component Properties Section (resizable height via unified Altium Blue slider)
+        comp_outer, comp_body = self._make_section(parent, "Component Properties")
+        self.comp_outer = comp_outer
+        comp_outer.configure(height=self._comp_panel_height)
+        comp_outer.grid(row=1, column=0, padx=8, pady=(2, 0), sticky="ew")
+        comp_outer.grid_propagate(False)
         comp_outer.grid_rowconfigure(1, weight=1)
         comp_body.grid_rowconfigure(0, weight=1)
         comp_body.grid_columnconfigure(1, weight=1)
@@ -1187,6 +1281,7 @@ class LcscToIntLibApp(ctk.CTk):
         self.sym_card.grid(row=0, column=3, padx=(0, 10), pady=8, sticky="ns")
         self.sym_card.grid_propagate(False)
         self.sym_card.grid_columnconfigure(0, weight=1)
+        self.sym_card.grid_rowconfigure(1, weight=1)
         sym_card = self.sym_card
 
         sym_hdr = ctk.CTkFrame(sym_card, fg_color="transparent")
@@ -1249,7 +1344,7 @@ class LcscToIntLibApp(ctk.CTk):
             border_width=1,
             border_color=BORDER_INPUT,
         )
-        self.sym_preview_box.grid(row=1, column=0, padx=5, pady=(0, 4), sticky="ew")
+        self.sym_preview_box.grid(row=1, column=0, padx=5, pady=(0, 4), sticky="nsew")
         self.sym_preview_box.grid_propagate(False)
 
         self.sym_preview_label = ctk.CTkLabel(
@@ -1309,10 +1404,36 @@ class LcscToIntLibApp(ctk.CTk):
         )
         self.lbl_pin_safety.grid(row=3, column=0, padx=6, pady=(0, 4), sticky="ew")
 
-        # 3. Export Section (in its own resizable pane between Component Properties and Recent Exports)
-        exp_outer, exp_body = self._make_section(self.exp_pane, "Export")
-        exp_outer.grid(row=0, column=0, padx=8, pady=(2, 2), sticky="nsew")
-        exp_outer.grid_rowconfigure(1, weight=1)
+        # Unified Altium Blue vertical slider between Component Properties & Export
+        def _comp_panel_bounds() -> tuple[int, int]:
+            dpi_scale = float(self._get_window_scaling() or 1.0)
+            total_h = parent.winfo_height() / dpi_scale
+            exp_h = self.exp_outer.winfo_height() / dpi_scale if self.exp_outer.winfo_height() > 10 else 176
+            search_h = search_outer.winfo_height() / dpi_scale if search_outer.winfo_height() > 10 else 68
+            max_h = max(236, min(380, int(total_h - search_h - exp_h - 110))) if total_h > 400 else 360
+            return (232, max_h)
+
+        def _commit_comp_panel_h(new_h: int) -> None:
+            min_h, max_h = _comp_panel_bounds()
+            new_h = max(min_h, min(max_h, new_h))
+            self._comp_panel_height = new_h
+            self.comp_outer.configure(height=new_h)
+            self.cfg["comp_panel_height"] = new_h
+            _save_config(self.cfg)
+            self._render_symbol_preview_card()
+
+        self.comp_exp_sash = self._make_v_drag_sash(
+            parent,
+            get_height=lambda: self._comp_panel_height,
+            get_bounds=_comp_panel_bounds,
+            on_commit=_commit_comp_panel_h,
+        )
+        self.comp_exp_sash.grid(row=2, column=0, padx=8, pady=1, sticky="ew")
+
+        # 3. Export Section (natural content height — Download .IntLib is NEVER clipped!)
+        exp_outer, exp_body = self._make_section(parent, "Export")
+        self.exp_outer = exp_outer
+        exp_outer.grid(row=3, column=0, padx=8, pady=0, sticky="ew")
         exp_body.grid_columnconfigure(0, weight=1)
 
         dir_row = ctk.CTkFrame(exp_body, fg_color="transparent")
@@ -1551,9 +1672,18 @@ class LcscToIntLibApp(ctk.CTk):
         self.download_btn.grid(row=3, column=0, padx=8, pady=(0, 7), sticky="ew")
         self._sync_datasheet_dir_visibility()
 
+        # Matching Altium Blue vertical slider between Export & Recent Exports
+        self.exp_hist_sash = self._make_v_drag_sash(
+            parent,
+            get_height=lambda: self._comp_panel_height,
+            get_bounds=_comp_panel_bounds,
+            on_commit=_commit_comp_panel_h,
+        )
+        self.exp_hist_sash.grid(row=4, column=0, padx=8, pady=1, sticky="ew")
+
         # 4. Recent Exports + Split 3D/2D Preview Pane (Altium style with draggable slider!)
-        hist_outer, hist_body = self._make_section(bottom_pane, "Recent Exports")
-        hist_outer.grid(row=0, column=0, padx=8, pady=(2, 6), sticky="nsew")
+        hist_outer, hist_body = self._make_section(parent, "Recent Exports")
+        hist_outer.grid(row=5, column=0, padx=8, pady=(0, 6), sticky="nsew")
         hist_outer.grid_rowconfigure(1, weight=1)
         hist_body.grid_rowconfigure(0, weight=1)
         hist_body.grid_columnconfigure(0, weight=1)
@@ -1642,37 +1772,18 @@ class LcscToIntLibApp(ctk.CTk):
     # ==================================================================
     def _build_integrate_page(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
-        parent.grid_rowconfigure(0, weight=1)
-
-        # Vertical resizable splitter for Integrate tab panels
-        self.integrate_vpaned = tk.PanedWindow(
-            parent,
-            orient="vertical",
-            bg=BG_WINDOW,
-            sashwidth=5,
-            sashrelief="flat",
-            sashpad=0,
-            bd=0,
-            sashcursor="sb_v_double_arrow",
-            opaqueresize=False,
-        )
-        self.integrate_vpaned.grid(row=0, column=0, sticky="nsew")
-
-        int_top = ctk.CTkFrame(self.integrate_vpaned, fg_color=BG_WINDOW, corner_radius=0)
-        int_top.grid_columnconfigure(0, weight=1)
-        int_top.grid_rowconfigure(0, weight=1)
-
-        int_mid = ctk.CTkFrame(self.integrate_vpaned, fg_color=BG_WINDOW, corner_radius=0)
-        int_mid.grid_columnconfigure(0, weight=1)
-        int_mid.grid_rowconfigure(0, weight=0)
-        int_mid.grid_rowconfigure(1, weight=1)
-
-        self.integrate_vpaned.add(int_top, minsize=140, stretch="always")
-        self.integrate_vpaned.add(int_mid, minsize=290, stretch="always")
+        parent.grid_rowconfigure(0, weight=0)  # Source Libraries (resizable via Altium slider)
+        parent.grid_rowconfigure(1, weight=0)  # Vertical Altium Blue slider 1
+        parent.grid_rowconfigure(2, weight=0)  # Integrated Library Output (natural height)
+        parent.grid_rowconfigure(3, weight=0)  # Vertical Altium Blue slider 2
+        parent.grid_rowconfigure(4, weight=1)  # Generated Packages (fills remaining height)
 
         # 1. Source Libraries Selection Section
-        src_outer, src_body = self._make_section(int_top, "Source Libraries (.IntLib)")
-        src_outer.grid(row=0, column=0, padx=8, pady=(8, 2), sticky="nsew")
+        src_outer, src_body = self._make_section(parent, "Source Libraries (.IntLib)")
+        self.int_src_outer = src_outer
+        src_outer.configure(height=self._int_src_height)
+        src_outer.grid(row=0, column=0, padx=8, pady=(8, 0), sticky="ew")
+        src_outer.grid_propagate(False)
         src_outer.grid_rowconfigure(1, weight=1)
         src_body.grid_rowconfigure(1, weight=1)
         src_body.grid_columnconfigure(0, weight=1)
@@ -1744,9 +1855,33 @@ class LcscToIntLibApp(ctk.CTk):
         self.int_list_scroll.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="nsew")
         self.int_list_scroll.grid_columnconfigure(0, weight=1)
 
-        # 2. Integrated Library Output Config
-        out_outer, out_body = self._make_section(int_mid, "Integrated Library Output")
-        out_outer.grid(row=0, column=0, padx=8, pady=(2, 4), sticky="ew")
+        # Unified Altium Blue vertical slider between Source Libraries & Output Config
+        def _int_src_bounds() -> tuple[int, int]:
+            dpi_scale = float(self._get_window_scaling() or 1.0)
+            total_h = parent.winfo_height() / dpi_scale
+            out_h = out_outer.winfo_height() / dpi_scale if out_outer.winfo_height() > 10 else 210
+            max_h = max(160, min(420, int(total_h - out_h - 115))) if total_h > 380 else 360
+            return (140, max_h)
+
+        def _commit_int_src_h(new_h: int) -> None:
+            min_h, max_h = _int_src_bounds()
+            new_h = max(min_h, min(max_h, new_h))
+            self._int_src_height = new_h
+            self.int_src_outer.configure(height=new_h)
+            self.cfg["int_src_height"] = new_h
+            _save_config(self.cfg)
+
+        self.int_src_sash = self._make_v_drag_sash(
+            parent,
+            get_height=lambda: self._int_src_height,
+            get_bounds=_int_src_bounds,
+            on_commit=_commit_int_src_h,
+        )
+        self.int_src_sash.grid(row=1, column=0, padx=8, pady=1, sticky="ew")
+
+        # 2. Integrated Library Output Config (natural height — never clipped!)
+        out_outer, out_body = self._make_section(parent, "Integrated Library Output")
+        out_outer.grid(row=2, column=0, padx=8, pady=0, sticky="ew")
         out_body.grid_columnconfigure(0, weight=1)
 
         form = ctk.CTkFrame(out_body, fg_color="transparent")
@@ -1893,9 +2028,18 @@ class LcscToIntLibApp(ctk.CTk):
         self.int_progress_bar.set(0.0)
         self.int_progress_bar.grid(row=1, column=0, columnspan=2, pady=(3, 0), sticky="ew")
 
+        # Matching Altium Blue vertical slider between Output Config & Generated Packages
+        self.int_out_sash = self._make_v_drag_sash(
+            parent,
+            get_height=lambda: self._int_src_height,
+            get_bounds=_int_src_bounds,
+            on_commit=_commit_int_src_h,
+        )
+        self.int_out_sash.grid(row=3, column=0, padx=8, pady=1, sticky="ew")
+
         # 3. Integration Output Log
-        log_outer, log_body = self._make_section(int_mid, "Generated Packages")
-        log_outer.grid(row=1, column=0, padx=8, pady=(4, 6), sticky="nsew")
+        log_outer, log_body = self._make_section(parent, "Generated Packages")
+        log_outer.grid(row=4, column=0, padx=8, pady=(0, 6), sticky="nsew")
         log_outer.grid_rowconfigure(1, weight=1)
         log_body.grid_rowconfigure(0, weight=1)
         log_body.grid_columnconfigure(0, weight=1)
@@ -2272,16 +2416,8 @@ class LcscToIntLibApp(ctk.CTk):
     def _sync_datasheet_dir_visibility(self) -> None:
         if self.save_datasheet_var.get():
             self.ds_dir_row.grid(row=1, column=0, padx=8, pady=(0, 5), sticky="ew")
-            try:
-                self.search_vpaned.paneconfigure(self.exp_pane, minsize=178)
-            except Exception:
-                pass
         else:
             self.ds_dir_row.grid_remove()
-            try:
-                self.search_vpaned.paneconfigure(self.exp_pane, minsize=142)
-            except Exception:
-                pass
 
     def _on_toggle_save_datasheet(self) -> None:
         self.cfg["save_datasheet"] = bool(self.save_datasheet_var.get())
@@ -2467,7 +2603,7 @@ class LcscToIntLibApp(ctk.CTk):
     def _render_symbol_preview_card(self) -> None:
         self._update_pin_safety_badge()
         pw = max(176, int(self._sym_card_width) - 16)
-        ph = 112
+        ph = max(108, min(260, int(self._comp_panel_height) - 124))
         try:
             if self._symbol_source == "celestial":
                 sym = self.current_celestial_sym
