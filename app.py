@@ -160,7 +160,6 @@ def _load_config() -> dict:
         "sym_card_width": 244,
         "comp_panel_height": 240,
         "int_src_height": 230,
-        "hits_table_height": 155,
     }
 
 
@@ -504,7 +503,9 @@ class LcscToIntLibApp(ctk.CTk):
         self._sym_card_width = max(224, min(420, int(self.cfg.get("sym_card_width", 244))))
         self._comp_panel_height = max(232, min(380, int(self.cfg.get("comp_panel_height", 240))))
         self._int_src_height = max(140, min(420, int(self.cfg.get("int_src_height", 230))))
-        self._hits_table_height = max(90, min(360, int(self.cfg.get("hits_table_height", 155))))
+        self._hits_table_height = max(96, min(340, int(self.cfg.get("hits_table_height", 150))))
+        self._source_popup: tk.Toplevel | None = None
+        self._hits_hover_iid: str | None = None
         self._sym_resize_after_id: str | None = None
         self._catalog_entries: list[CelestialCatalogEntry] | None = None
         self.is_busy = False
@@ -1025,48 +1026,22 @@ class LcscToIntLibApp(ctk.CTk):
         search_row.grid_columnconfigure(2, weight=1)
 
         self.search_source_var = ctk.StringVar(value="LCSC")
-        src_seg = ctk.CTkFrame(
+        self.search_source_btn = ctk.CTkButton(
             search_row,
-            fg_color=BG_INPUT,
+            text="LCSC  ▾",
+            width=136,
+            height=28,
             corner_radius=2,
             border_width=1,
             border_color=BORDER_INPUT,
-            height=28,
-        )
-        src_seg.grid(row=0, column=0, padx=(0, 6))
-        src_seg.grid_propagate(False)
-        src_seg.grid_rowconfigure(0, weight=1)
-
-        self.btn_src_lcsc = ctk.CTkButton(
-            src_seg,
-            text="LCSC",
-            width=54,
-            height=24,
-            corner_radius=1,
-            border_width=0,
-            fg_color=ALTIUM_BLUE,
-            hover_color=ALTIUM_BLUE_HOVER,
-            text_color="#FFFFFF",
+            fg_color=BG_BTN,
+            hover_color=ALTIUM_BLUE,
+            text_color=TEXT_PRIMARY,
+            anchor="w",
             font=ctk.CTkFont(family=FONT_UI, size=11, weight="bold"),
-            command=lambda: self._select_search_source("LCSC"),
+            command=self._toggle_search_source_popup,
         )
-        self.btn_src_lcsc.grid(row=0, column=0, padx=(2, 1), pady=2)
-
-        self.btn_src_uc = ctk.CTkButton(
-            src_seg,
-            text="User Contributed",
-            width=114,
-            height=24,
-            corner_radius=1,
-            border_width=0,
-            fg_color="transparent",
-            hover_color=BG_BTN_HOVER,
-            text_color=TEXT_SECONDARY,
-            font=ctk.CTkFont(family=FONT_UI, size=11, weight="bold"),
-            command=lambda: self._select_search_source("User Contributed"),
-        )
-        self.btn_src_uc.grid(row=0, column=1, padx=(1, 2), pady=2)
-        src_seg.configure(width=174)
+        self.search_source_btn.grid(row=0, column=0, padx=(0, 6))
 
         self.uc_fp_only_var = ctk.BooleanVar(value=False)
         self.uc_fp_only_chk = ctk.CTkCheckBox(
@@ -1208,16 +1183,13 @@ class LcscToIntLibApp(ctk.CTk):
             command=self._hide_hits,
         ).grid(row=0, column=2, padx=(4, 4), pady=3)
 
-        # Styled Altium Dark Gray ttk.Treeview table (borderless dark — zero white frame!)
+        # Styled Altium Dark Gray ttk.Treeview table (borderless dark gray, fast for 100-500+ results!)
         tv_style = ttk.Style(self)
         try:
             tv_style.theme_use("clam")
         except Exception:
             pass
-        tv_style.layout(
-            "Altium.Treeview",
-            [("Altium.Treeview.treearea", {"sticky": "nswe"})],
-        )
+        tv_style.layout("Altium.Treeview", [("Altium.Treeview.treearea", {"sticky": "nswe"})])
         tv_style.configure(
             "Altium.Treeview",
             background=BG_INPUT,
@@ -1240,10 +1212,10 @@ class LcscToIntLibApp(ctk.CTk):
             "Altium.Treeview.Heading",
             background=BG_HEADER,
             foreground="#FFFFFF",
-            bordercolor=BORDER_PANEL,
+            bordercolor=BG_PANEL,
             lightcolor=BG_HEADER,
-            darkcolor=BORDER_PANEL,
-            borderwidth=1,
+            darkcolor=BG_PANEL,
+            borderwidth=0,
             relief="flat",
             font=(FONT_UI, 9, "bold"),
         )
@@ -1260,18 +1232,20 @@ class LcscToIntLibApp(ctk.CTk):
             darkcolor=BG_BTN,
             arrowcolor=TEXT_SECONDARY,
             relief="flat",
-            borderwidth=0,
+        )
+        tv_style.map(
+            "Altium.Vertical.TScrollbar",
+            background=[("active", ALTIUM_BLUE)],
         )
 
-        dpi_init = float(self._get_window_scaling() or 1.0)
-        self.hits_tree_wrap = tk.Frame(
+        self.hits_tree_wrap = ctk.CTkFrame(
             self.hits_container,
-            bg=BG_INPUT,
-            bd=0,
-            highlightthickness=0,
-            height=int(round(self._hits_table_height * dpi_init)),
+            fg_color=BG_INPUT,
+            corner_radius=0,
+            border_width=0,
+            height=self._hits_table_height,
         )
-        self.hits_tree_wrap.grid(row=1, column=0, padx=1, pady=(0, 1), sticky="nsew")
+        self.hits_tree_wrap.grid(row=1, column=0, sticky="nsew")
         self.hits_tree_wrap.grid_propagate(False)
         self.hits_tree_wrap.grid_columnconfigure(0, weight=1)
         self.hits_tree_wrap.grid_rowconfigure(0, weight=1)
@@ -1287,7 +1261,10 @@ class LcscToIntLibApp(ctk.CTk):
         self.hits_tree.grid(row=0, column=0, sticky="nsew")
         self.hits_tree.tag_configure("even", background=BG_INPUT, foreground=TEXT_PRIMARY)
         self.hits_tree.tag_configure("odd", background=BG_ROW_ALT, foreground=TEXT_PRIMARY)
+        self.hits_tree.tag_configure("hover", background="#146DA8", foreground="#FFFFFF")
         self.hits_tree.bind("<<TreeviewSelect>>", self._on_hits_tree_select)
+        self.hits_tree.bind("<Motion>", self._on_hits_tree_motion)
+        self.hits_tree.bind("<Leave>", self._on_hits_tree_leave)
 
         hits_vscroll = ttk.Scrollbar(
             self.hits_tree_wrap,
@@ -1298,28 +1275,28 @@ class LcscToIntLibApp(ctk.CTk):
         hits_vscroll.grid(row=0, column=1, sticky="ns")
         self.hits_tree.configure(yscrollcommand=hits_vscroll.set)
 
-        # Unified Altium Blue vertical slider below Search Results table
+        # Unified Altium Blue vertical slider at bottom of Search Results table
         def _hits_table_bounds() -> tuple[int, int]:
             dpi_scale = float(self._get_window_scaling() or 1.0)
             total_h = parent.winfo_height() / dpi_scale
-            max_h = max(140, min(360, int(total_h * 0.42))) if total_h > 400 else 320
-            return (90, max_h)
+            max_h = max(140, min(340, int(total_h * 0.42))) if total_h > 400 else 300
+            return (96, max_h)
 
         def _commit_hits_table_h(new_h: int) -> None:
             min_h, max_h = _hits_table_bounds()
             new_h = max(min_h, min(max_h, new_h))
             self._hits_table_height = new_h
-            dpi_scale = float(self._get_window_scaling() or 1.0)
-            self.hits_tree_wrap.configure(height=int(round(new_h * dpi_scale)))
+            self.hits_tree_wrap.configure(height=new_h)
             self.cfg["hits_table_height"] = new_h
             _save_config(self.cfg)
 
-        self.hits_sash = self._make_v_drag_sash(
-            search_body,
+        self.hits_v_sash = self._make_v_drag_sash(
+            self.hits_container,
             get_height=lambda: self._hits_table_height,
             get_bounds=_hits_table_bounds,
             on_commit=_commit_hits_table_h,
         )
+        self.hits_v_sash.grid(row=2, column=0, sticky="ew")
 
         # 2. Component Properties Section (resizable height via unified Altium Blue slider)
         comp_outer, comp_body = self._make_section(parent, "Component Properties")
@@ -3361,23 +3338,85 @@ class LcscToIntLibApp(ctk.CTk):
     # ------------------------------------------------------------------
     # Search & Fetch
     # ------------------------------------------------------------------
-    def _select_search_source(self, value: str) -> None:
-        self.search_source_var.set(value)
-        self._on_search_source_changed(value)
+    def _close_search_source_popup(self) -> None:
+        if self._source_popup is not None:
+            try:
+                self._source_popup.destroy()
+            except Exception:
+                pass
+            self._source_popup = None
+
+    def _toggle_search_source_popup(self) -> None:
+        if self._source_popup is not None and self._source_popup.winfo_exists():
+            self._close_search_source_popup()
+            return
+
+        popup = tk.Toplevel(self)
+        popup.overrideredirect(True)
+        popup.configure(bg=BG_PANEL, bd=0, highlightthickness=0)
+        popup.attributes("-topmost", True)
+        self._source_popup = popup
+
+        self.update_idletasks()
+        bx = self.search_source_btn.winfo_rootx()
+        by = self.search_source_btn.winfo_rooty() + self.search_source_btn.winfo_height() + 1
+        bw = max(150, self.search_source_btn.winfo_width())
+
+        inner = tk.Frame(popup, bg=BG_PANEL, bd=0, highlightthickness=0)
+        inner.pack(fill="both", expand=True)
+
+        cur_val = self.search_source_var.get()
+        for opt in ("LCSC", "User Contributed"):
+            is_cur = (opt == cur_val)
+            row = tk.Label(
+                inner,
+                text=f"  {opt}",
+                anchor="w",
+                bg=BG_MENUBAR_ACTIVE if is_cur else BG_PANEL,
+                fg="#FFFFFF" if is_cur else TEXT_PRIMARY,
+                font=(FONT_UI, 10, "bold" if is_cur else "normal"),
+                padx=8,
+                pady=6,
+                cursor="hand2",
+            )
+            row.pack(fill="x")
+
+            def _on_enter(_e, r=row):
+                r.configure(bg=ALTIUM_BLUE, fg="#FFFFFF")
+
+            def _on_leave(_e, r=row, cur=is_cur):
+                r.configure(
+                    bg=BG_MENUBAR_ACTIVE if cur else BG_PANEL,
+                    fg="#FFFFFF" if cur else TEXT_PRIMARY,
+                )
+
+            def _on_pick(_e, val=opt):
+                self._close_search_source_popup()
+                self.search_source_var.set(val)
+                self._on_search_source_changed(val)
+
+            row.bind("<Enter>", _on_enter)
+            row.bind("<Leave>", _on_leave)
+            row.bind("<Button-1>", _on_pick)
+
+        popup.update_idletasks()
+        ph = popup.winfo_reqheight()
+        popup.geometry(f"{bw}x{ph}+{bx}+{by}")
+        popup.bind("<FocusOut>", lambda _e: self._close_search_source_popup())
+        popup.bind("<Escape>", lambda _e: self._close_search_source_popup())
+        popup.focus_set()
 
     def _on_search_source_changed(self, value: str) -> None:
+        self._close_search_source_popup()
+        self.search_source_btn.configure(text=f"{value}  ▾")
         self._hide_hits()
         if value == "User Contributed":
-            self.btn_src_lcsc.configure(fg_color="transparent", text_color=TEXT_SECONDARY)
-            self.btn_src_uc.configure(fg_color=ALTIUM_BLUE, text_color="#FFFFFF")
             self.uc_fp_only_chk.grid(row=0, column=1, padx=(0, 6))
             self.search_entry.configure(
                 placeholder_text="EasyEDA User Contributed keyword (e.g. ESP32, OLED, Relay) or UUID..."
             )
             self._set_status("Search source: EasyEDA User Contributed (community parts)", TEXT_SECONDARY)
         else:
-            self.btn_src_lcsc.configure(fg_color=ALTIUM_BLUE, text_color="#FFFFFF")
-            self.btn_src_uc.configure(fg_color="transparent", text_color=TEXT_SECONDARY)
             self.uc_fp_only_chk.grid_remove()
             self.search_entry.configure(
                 placeholder_text="LCSC Part # (e.g. C465406), URL, or MPN..."
@@ -3650,12 +3689,33 @@ class LcscToIntLibApp(ctk.CTk):
         else:
             self.btn_hits_more.grid_forget()
 
-        self.hits_container.grid(row=1, column=0, padx=8, pady=(0, 2), sticky="ew")
-        self.hits_sash.grid(row=2, column=0, padx=8, pady=(0, 4), sticky="ew")
+        self.hits_container.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="ew")
         self._set_status(
             f"Loaded {total_loaded} {src_lbl} parts for '{keyword}' — click any row to preview",
             TEXT_PRIMARY,
         )
+
+    def _restore_hit_row_tag(self, iid: str | None) -> None:
+        if not iid or not self.hits_tree.exists(iid):
+            return
+        try:
+            idx = int(iid[1:]) if iid.startswith("r") else 0
+        except ValueError:
+            idx = 0
+        self.hits_tree.item(iid, tags=("even" if idx % 2 == 0 else "odd",))
+
+    def _on_hits_tree_motion(self, event) -> None:
+        iid = self.hits_tree.identify_row(event.y)
+        if iid == self._hits_hover_iid:
+            return
+        self._restore_hit_row_tag(self._hits_hover_iid)
+        self._hits_hover_iid = iid or None
+        if iid and self.hits_tree.exists(iid):
+            self.hits_tree.item(iid, tags=("hover",))
+
+    def _on_hits_tree_leave(self, _event=None) -> None:
+        self._restore_hit_row_tag(self._hits_hover_iid)
+        self._hits_hover_iid = None
 
     def _on_hits_tree_select(self, _event=None) -> None:
         if self._suppress_tree_select:
@@ -3684,7 +3744,6 @@ class LcscToIntLibApp(ctk.CTk):
 
     def _hide_hits(self) -> None:
         self.hits_container.grid_forget()
-        self.hits_sash.grid_forget()
 
     def _start_fetch_user_component(self, component_uuid: str, label: str = "") -> None:
         self._fetch_seq += 1
