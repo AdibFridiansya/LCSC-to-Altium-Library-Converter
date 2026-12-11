@@ -620,6 +620,36 @@ def get_celestial_cache_path(template: CelestialTemplate) -> Path:
     return CACHE_DIR / f"{template.key}.SchLib"
 
 
+def prune_celestial_cache(*, max_files: int = 80) -> int:
+    """Remove leftover .tmp / corrupted files and keep disk cache bounded by mtime."""
+    if not CACHE_DIR.exists():
+        return 0
+    removed = 0
+    schlibs: list[Path] = []
+    for p in CACHE_DIR.iterdir():
+        if not p.is_file():
+            continue
+        if p.name == INDEX_CACHE_PATH.name:
+            continue
+        if p.suffix.lower() == ".tmp" or p.stat().st_size < 256:
+            try:
+                p.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+        elif p.suffix.lower() == ".schlib":
+            schlibs.append(p)
+    if len(schlibs) > max_files:
+        schlibs.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+        for stale in schlibs[max_files:]:
+            try:
+                stale.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def _repair_schlib_fileheader(path: Path) -> bool:
     """Repair Altium SchLib files whose FileHeader has trailing binary component table bytes.
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import tempfile
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,8 +42,9 @@ class PreviewAsset:
     arcs_2d: list[dict[str, Any]]
 
 
-# In-memory cache so re-clicking any recent export is instant
-_MESH_CACHE: dict[str, PreparedMesh3D] = {}
+# Bounded LRU in-memory cache (max 16 meshes) so re-clicking recent exports is instant without RAM bloat
+_MESH_CACHE_MAX = 16
+_MESH_CACHE: OrderedDict[str, PreparedMesh3D] = OrderedDict()
 
 
 def tessellate_step_to_mesh(
@@ -57,6 +59,7 @@ def tessellate_step_to_mesh(
     key = hashlib.sha256(step_bytes).hexdigest() + f":{rot_x_deg:.1f}:{rot_y_deg:.1f}:{rot_z_deg:.1f}"
     cached = _MESH_CACHE.get(key)
     if cached is not None:
+        _MESH_CACHE.move_to_end(key)
         return cached
 
     # Adaptive deflection: start crisp; if too dense, geometer respects max_triangles or we retry coarser
@@ -194,9 +197,10 @@ def tessellate_step_to_mesh(
         radius=radius,
         size_mm=(float(size[0]), float(size[1]), float(size[2])),
     )
-    if len(_MESH_CACHE) > 24:
-        _MESH_CACHE.pop(next(iter(_MESH_CACHE)))
     _MESH_CACHE[key] = prepared
+    _MESH_CACHE.move_to_end(key)
+    while len(_MESH_CACHE) > _MESH_CACHE_MAX:
+        _MESH_CACHE.popitem(last=False)
     return prepared
 
 

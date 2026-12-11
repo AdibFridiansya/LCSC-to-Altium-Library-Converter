@@ -42,6 +42,7 @@ from celestial_symbols import (
     load_celestial_catalog_index,
     load_celestial_symbol,
     make_dynamic_template,
+    prune_celestial_cache,
     resolve_pin_mapping,
     search_celestial_catalog,
     suggest_celestial_template,
@@ -194,6 +195,9 @@ class AltiumPreviewPane(ctk.CTkFrame):
         self._drag_last: tuple[int, int] | None = None
         self._photo_ref: ImageTk.PhotoImage | None = None
         self._hq_after_id: str | None = None
+        self._drag_after_id: str | None = None
+        self._resize_after_id: str | None = None
+        self._last_canvas_size: tuple[int, int] = (0, 0)
         self._loading = False
 
         # Header strip (exact Altium Footprint panel style: "Footprint | <name> | Hide")
@@ -296,7 +300,26 @@ class AltiumPreviewPane(ctk.CTkFrame):
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.canvas.bind("<Double-Button-1>", self._on_reset_view)
         self.canvas.bind("<MouseWheel>", self._on_wheel)
-        self.canvas.bind("<Configure>", lambda _e: self._render(hq=True))
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+
+    def _on_canvas_configure(self, event) -> None:
+        size = (int(event.width), int(event.height))
+        if size == self._last_canvas_size or size[0] < 20 or size[1] < 20:
+            return
+        self._last_canvas_size = size
+        if self._asset is None:
+            return
+        if self._resize_after_id is not None:
+            try:
+                self.after_cancel(self._resize_after_id)
+            except Exception:
+                pass
+        self._resize_after_id = self.after(60, self._run_resize_render)
+
+    def _run_resize_render(self) -> None:
+        self._resize_after_id = None
+        if self._asset is not None:
+            self._render(hq=True)
 
     def show_loading(self, label: str) -> None:
         self._loading = True
@@ -398,7 +421,14 @@ class AltiumPreviewPane(ctk.CTkFrame):
         self._drag_last = (event.x, event.y)
         self._yaw = (self._yaw + dx * 0.75) % 360.0
         self._pitch = max(-85.0, min(85.0, self._pitch + dy * 0.65))
-        self._render(hq=False)
+        # Cap interactive 3D rotation to ~60fps so high-DPI/1000Hz mice never queue lag
+        if self._drag_after_id is None:
+            self._drag_after_id = self.after(16, self._run_drag_render)
+
+    def _run_drag_render(self) -> None:
+        self._drag_after_id = None
+        if self._asset is not None and self._mode == "3D":
+            self._render(hq=False)
 
     def _on_release(self, _event) -> None:
         self._drag_last = None
@@ -506,6 +536,9 @@ class LcscToIntLibApp(ctk.CTk):
         self._hits_table_height = max(96, min(340, int(self.cfg.get("hits_table_height", 150))))
         self._source_popup: tk.Toplevel | None = None
         self._hits_hover_iid: str | None = None
+        self._tree_select_after_id: str | None = None
+        self._scroll_sync_after_id: str | None = None
+        self._last_scroll_metrics: tuple[int, int, int] = (0, 0, 0)
         self._sym_resize_after_id: str | None = None
         self._catalog_entries: list[CelestialCatalogEntry] | None = None
         self.is_busy = False
@@ -520,10 +553,68 @@ class LcscToIntLibApp(ctk.CTk):
         self._integrate_items: list[IntLibFileInfo] = []
         self._integrate_log_count = 0
 
+        self._init_ttk_styles()
         self._build_ui()
         self._switch_tab("search")
         self._init_clipboard_baseline()
         self.after(650, self._poll_clipboard)
+        threading.Thread(target=prune_celestial_cache, daemon=True).start()
+
+    def _init_ttk_styles(self) -> None:
+        """Configure all Altium Dark Gray ttk widget styles once at startup."""
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.layout("Altium.Treeview", [("Altium.Treeview.treearea", {"sticky": "nswe"})])
+        style.configure(
+            "Altium.Treeview",
+            background=BG_INPUT,
+            fieldbackground=BG_INPUT,
+            foreground=TEXT_PRIMARY,
+            bordercolor=BG_INPUT,
+            lightcolor=BG_INPUT,
+            darkcolor=BG_INPUT,
+            borderwidth=0,
+            relief="flat",
+            rowheight=23,
+            font=(FONT_UI, 9),
+        )
+        style.map(
+            "Altium.Treeview",
+            background=[("selected", ALTIUM_BLUE)],
+            foreground=[("selected", "#FFFFFF")],
+        )
+        style.configure(
+            "Altium.Treeview.Heading",
+            background=BG_HEADER,
+            foreground="#FFFFFF",
+            bordercolor=BG_PANEL,
+            lightcolor=BG_HEADER,
+            darkcolor=BG_PANEL,
+            borderwidth=0,
+            relief="flat",
+            font=(FONT_UI, 9, "bold"),
+        )
+        style.map(
+            "Altium.Treeview.Heading",
+            background=[("active", BG_BTN_HOVER)],
+        )
+        style.configure(
+            "Altium.Vertical.TScrollbar",
+            background=BG_BTN,
+            troughcolor=BG_INPUT,
+            bordercolor=BG_INPUT,
+            lightcolor=BG_BTN,
+            darkcolor=BG_BTN,
+            arrowcolor=TEXT_SECONDARY,
+            relief="flat",
+        )
+        style.map(
+            "Altium.Vertical.TScrollbar",
+            background=[("active", ALTIUM_BLUE)],
+        )
 
     def _apply_window_icon(self) -> None:
         """Apply crisp multi-resolution .ico icon to Windows title bar and taskbar."""
@@ -1012,33 +1103,12 @@ class LcscToIntLibApp(ctk.CTk):
         page_host.grid_columnconfigure(1, weight=0)
         page_host.grid_rowconfigure(0, weight=1)
 
-        # Ensure Altium dark scrollbar style is ready before creating main page scrollbar
-        _sb_style = ttk.Style(self)
-        try:
-            _sb_style.theme_use("clam")
-        except Exception:
-            pass
-        _sb_style.configure(
-            "Altium.Vertical.TScrollbar",
-            background=BG_BTN,
-            troughcolor=BG_INPUT,
-            bordercolor=BG_INPUT,
-            lightcolor=BG_BTN,
-            darkcolor=BG_BTN,
-            arrowcolor=TEXT_SECONDARY,
-            relief="flat",
-        )
-        _sb_style.map(
-            "Altium.Vertical.TScrollbar",
-            background=[("active", ALTIUM_BLUE)],
-        )
-
         self.search_canvas = tk.Canvas(
             page_host,
             bg=BG_WINDOW,
             bd=0,
             highlightthickness=0,
-            yscrollincrement=24,
+            yscrollincrement=12,
         )
         self.search_canvas.grid(row=0, column=0, sticky="nsew")
 
@@ -1062,25 +1132,36 @@ class LcscToIntLibApp(ctk.CTk):
             anchor="nw",
         )
 
-        def _sync_search_scroll(_event=None) -> None:
+        def _do_sync_search_scroll() -> None:
+            self._scroll_sync_after_id = None
             cw = self.search_canvas.winfo_width()
             ch = self.search_canvas.winfo_height()
             if cw <= 1 or ch <= 1:
                 return
             req_h = self.search_content.winfo_reqheight()
+            metrics = (cw, ch, req_h)
+            if metrics == self._last_scroll_metrics:
+                return
+            self._last_scroll_metrics = metrics
             target_h = max(ch, req_h)
             self.search_canvas.itemconfigure(self._search_canvas_win, width=cw, height=target_h)
             self.search_canvas.configure(scrollregion=(0, 0, cw, target_h))
-            # If content fits inside viewport, reset scroll to top cleanly
             if req_h <= ch:
                 self.search_canvas.yview_moveto(0.0)
 
-        self._sync_search_scroll = _sync_search_scroll
+        def _sync_search_scroll(_event=None) -> None:
+            if self._scroll_sync_after_id is None:
+                self._scroll_sync_after_id = self.after_idle(_do_sync_search_scroll)
+
+        self._sync_search_scroll = _do_sync_search_scroll
         self.search_canvas.bind("<Configure>", _sync_search_scroll)
         self.search_content.bind("<Configure>", _sync_search_scroll)
 
         def _on_search_wheel(event) -> None:
             if self._active_tab != "search":
+                return
+            # Fast early exit if page doesn't need vertical scrolling
+            if self.search_content.winfo_reqheight() <= self.search_canvas.winfo_height() + 2:
                 return
             # Let inner scrollable/zoomable widgets handle their own mousewheel
             cur = event.widget
@@ -1093,11 +1174,8 @@ class LcscToIntLibApp(ctk.CTk):
                 if cur in inner_targets:
                     return
                 cur = getattr(cur, "master", None)
-            # Only scroll main page if content is actually taller than the canvas viewport
-            if self.search_content.winfo_reqheight() <= self.search_canvas.winfo_height() + 2:
-                return
             delta = -1 if event.delta > 0 else 1
-            self.search_canvas.yview_scroll(delta * 2, "units")
+            self.search_canvas.yview_scroll(delta * 3, "units")
 
         self.bind_all("<MouseWheel>", _on_search_wheel, add="+")
 
@@ -1303,61 +1381,6 @@ class LcscToIntLibApp(ctk.CTk):
             font=ctk.CTkFont(family=FONT_UI, size=9),
             command=self._hide_hits,
         ).grid(row=0, column=2, padx=(4, 4), pady=3)
-
-        # Styled Altium Dark Gray ttk.Treeview table (borderless dark gray, fast for 100-500+ results!)
-        tv_style = ttk.Style(self)
-        try:
-            tv_style.theme_use("clam")
-        except Exception:
-            pass
-        tv_style.layout("Altium.Treeview", [("Altium.Treeview.treearea", {"sticky": "nswe"})])
-        tv_style.configure(
-            "Altium.Treeview",
-            background=BG_INPUT,
-            fieldbackground=BG_INPUT,
-            foreground=TEXT_PRIMARY,
-            bordercolor=BG_INPUT,
-            lightcolor=BG_INPUT,
-            darkcolor=BG_INPUT,
-            borderwidth=0,
-            relief="flat",
-            rowheight=23,
-            font=(FONT_UI, 9),
-        )
-        tv_style.map(
-            "Altium.Treeview",
-            background=[("selected", ALTIUM_BLUE)],
-            foreground=[("selected", "#FFFFFF")],
-        )
-        tv_style.configure(
-            "Altium.Treeview.Heading",
-            background=BG_HEADER,
-            foreground="#FFFFFF",
-            bordercolor=BG_PANEL,
-            lightcolor=BG_HEADER,
-            darkcolor=BG_PANEL,
-            borderwidth=0,
-            relief="flat",
-            font=(FONT_UI, 9, "bold"),
-        )
-        tv_style.map(
-            "Altium.Treeview.Heading",
-            background=[("active", BG_BTN_HOVER)],
-        )
-        tv_style.configure(
-            "Altium.Vertical.TScrollbar",
-            background=BG_BTN,
-            troughcolor=BG_INPUT,
-            bordercolor=BG_INPUT,
-            lightcolor=BG_BTN,
-            darkcolor=BG_BTN,
-            arrowcolor=TEXT_SECONDARY,
-            relief="flat",
-        )
-        tv_style.map(
-            "Altium.Vertical.TScrollbar",
-            background=[("active", ALTIUM_BLUE)],
-        )
 
         self.hits_tree_wrap = ctk.CTkFrame(
             self.hits_container,
@@ -3882,6 +3905,16 @@ class LcscToIntLibApp(ctk.CTk):
         hit = self._search_hits_by_iid.get(sel[0])
         if hit is None:
             return
+        # Debounce rapid ↑/↓ arrow navigation (140ms) so scanning 100+ rows stays silky smooth
+        if self._tree_select_after_id is not None:
+            try:
+                self.after_cancel(self._tree_select_after_id)
+            except Exception:
+                pass
+        self._tree_select_after_id = self.after(140, lambda h=hit: self._commit_hits_tree_select(h))
+
+    def _commit_hits_tree_select(self, hit: SearchHit) -> None:
+        self._tree_select_after_id = None
         if hit.source == "user_contributed":
             self._select_user_hit(hit)
         else:
