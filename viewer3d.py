@@ -506,3 +506,71 @@ def render_2d_footprint_preview(
             draw.ellipse([px - hr, py - hr, px + hr, py + hr], fill=(28, 28, 30), outline=(110, 110, 115))
 
     return img
+
+
+def preview_asset_from_parsed_footprint(parsed_fp, *, label: str = "") -> PreviewAsset:
+    """Build a 2D PreviewAsset directly from a ParsedFootprint (instant, no .IntLib build needed)."""
+    layer_map = {
+        1: int(PcbLayer.TOP),
+        2: int(PcbLayer.BOTTOM),
+        3: int(PcbLayer.TOP_OVERLAY),
+        4: int(PcbLayer.BOTTOM_OVERLAY),
+        10: int(PcbLayer.MECHANICAL_1),
+        11: int(PcbLayer.MULTI_LAYER),
+        12: int(PcbLayer.MECHANICAL_13),
+        13: int(PcbLayer.MECHANICAL_13),
+        15: int(PcbLayer.MECHANICAL_15),
+    }
+
+    pads_2d: list[dict[str, Any]] = []
+    tracks_2d: list[dict[str, Any]] = []
+    arcs_2d: list[dict[str, Any]] = []
+
+    if parsed_fp is not None:
+        for p in getattr(parsed_fp, "pads", ()) or ():
+            shp = str(getattr(p, "shape", "RECT")).upper()
+            shape_code = 1 if shp in ("ELLIPSE", "OVAL", "ROUND", "CIRCLE") else 2
+            pads_2d.append(
+                {
+                    "x": float(p.x_mils),
+                    "y": float(p.y_mils),
+                    "w": max(4.0, float(p.width_mils)),
+                    "h": max(4.0, float(p.height_mils)),
+                    "hole": max(0.0, float(getattr(p, "hole_diameter_mils", 0.0) or 0.0)),
+                    "rot": float(getattr(p, "rotation_deg", 0.0) or 0.0),
+                    "shape": shape_code,
+                    "layer": layer_map.get(int(getattr(p, "layer_id", 1) or 1), int(PcbLayer.TOP)),
+                }
+            )
+        for tr in getattr(parsed_fp, "tracks", ()) or ():
+            tracks_2d.append(
+                {
+                    "x1": float(tr.x1_mils),
+                    "y1": float(tr.y1_mils),
+                    "x2": float(tr.x2_mils),
+                    "y2": float(tr.y2_mils),
+                    "w": max(2.0, float(getattr(tr, "width_mils", 5.0) or 5.0)),
+                    "layer": layer_map.get(int(getattr(tr, "layer_id", 3) or 3), int(PcbLayer.TOP_OVERLAY)),
+                }
+            )
+        for a in getattr(parsed_fp, "arcs", ()) or ():
+            arcs_2d.append(
+                {
+                    "cx": float(a.cx_mils),
+                    "cy": float(a.cy_mils),
+                    "r": max(1.0, float(a.radius_mils)),
+                    "sa": float(a.start_angle_deg),
+                    "ea": float(a.end_angle_deg),
+                    "layer": layer_map.get(int(getattr(a, "layer_id", 3) or 3), int(PcbLayer.TOP_OVERLAY)),
+                }
+            )
+
+    fp_name = getattr(parsed_fp, "name", "") if parsed_fp is not None else ""
+    return PreviewAsset(
+        footprint_name=fp_name or label or "Footprint",
+        library_label=label or fp_name or "Footprint",
+        mesh_3d=None,
+        pads_2d=pads_2d,
+        tracks_2d=tracks_2d,
+        arcs_2d=arcs_2d,
+    )

@@ -69,6 +69,7 @@ from symbol_preview import render_symbol_preview
 from viewer3d import (
     PreviewAsset,
     load_preview_from_intlib,
+    preview_asset_from_parsed_footprint,
     render_2d_footprint_preview,
     render_3d_preview,
 )
@@ -1362,9 +1363,22 @@ class LcscToIntLibApp(ctk.CTk):
         sym_card = self.sym_card
 
         sym_hdr = ctk.CTkFrame(sym_card, fg_color="transparent")
+        self.sym_hdr = sym_hdr
         sym_hdr.grid(row=0, column=0, padx=5, pady=(5, 4), sticky="ew")
         sym_hdr.grid_columnconfigure(0, weight=1)
         sym_hdr.grid_columnconfigure(1, weight=1)
+
+        # Alternate header shown in User Contributed mode (Footprint-only preview, no Celestial compare)
+        self.uc_fp_hdr = ctk.CTkFrame(sym_card, fg_color=BG_HEADER, corner_radius=2, height=22)
+        self.uc_fp_hdr.grid_propagate(False)
+        self.uc_fp_hdr.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            self.uc_fp_hdr,
+            text="PCB Footprint Preview",
+            font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).grid(row=0, column=0, padx=7, sticky="w")
 
         self.btn_sym_easyeda = ctk.CTkButton(
             sym_hdr,
@@ -1432,9 +1446,10 @@ class LcscToIntLibApp(ctk.CTk):
             cursor="hand2",
         )
         self.sym_preview_label.place(relx=0.5, rely=0.5, anchor="center")
-        self.sym_preview_label.bind("<Button-1>", lambda _e: self._open_symbol_compare_dialog())
+        self.sym_preview_label.bind("<Button-1>", self._on_preview_card_click)
 
         tpl_row = ctk.CTkFrame(sym_card, fg_color="transparent")
+        self.sym_tpl_row = tpl_row
         tpl_row.grid(row=2, column=0, padx=5, pady=(0, 3), sticky="ew")
         tpl_row.grid_columnconfigure(0, weight=1)
 
@@ -2660,7 +2675,46 @@ class LcscToIntLibApp(ctk.CTk):
         self.sym_preview_label.configure(image=None, text="Load failed")
         self.lbl_pin_safety.configure(text=f"Fetch error: {msg[:38]}", text_color=STATUS_ERR)
 
+    def _is_user_contributed_preview_mode(self) -> bool:
+        return self.search_source_var.get() == "User Contributed"
+
+    def _on_preview_card_click(self, _event=None) -> None:
+        if not self._is_user_contributed_preview_mode():
+            self._open_symbol_compare_dialog()
+
+    def _sync_preview_card_mode(self) -> None:
+        if self._is_user_contributed_preview_mode():
+            self.sym_hdr.grid_remove()
+            self.sym_tpl_row.grid_remove()
+            self.uc_fp_hdr.grid(row=0, column=0, padx=5, pady=(5, 4), sticky="ew")
+            self.sym_preview_box.configure(fg_color="#1C1C1E")
+            self.sym_preview_label.configure(cursor="")
+        else:
+            self.uc_fp_hdr.grid_remove()
+            self.sym_hdr.grid(row=0, column=0, padx=5, pady=(5, 4), sticky="ew")
+            self.sym_tpl_row.grid(row=2, column=0, padx=5, pady=(0, 3), sticky="ew")
+            self.sym_preview_box.configure(fg_color="#FAF9F0")
+            self.sym_preview_label.configure(cursor="hand2")
+
     def _update_pin_safety_badge(self) -> None:
+        if self._is_user_contributed_preview_mode():
+            fp = self.current_parsed_fp
+            if fp is None:
+                self.lbl_pin_safety.configure(text="Footprint preview", text_color=TEXT_MUTED)
+                return
+            n_pads = len(getattr(fp, "pads", ()) or ())
+            has_geom = bool(n_pads or getattr(fp, "tracks", ()) or getattr(fp, "arcs", ()))
+            if not has_geom:
+                self.lbl_pin_safety.configure(
+                    text="No PCB Footprint (Symbol Only)", text_color=STATUS_WARN
+                )
+            else:
+                fp_lbl = fp.name if len(fp.name) <= 26 else (fp.name[:24] + "…")
+                self.lbl_pin_safety.configure(
+                    text=f"{fp_lbl}  •  {n_pads} Pads", text_color=TEXT_SECONDARY
+                )
+            return
+
         if self._symbol_source == "easyeda":
             n_pins = len(self.current_parsed_sym.pins) if self.current_parsed_sym else 0
             style_lbl = "Native Style" if self.altium_style_var.get() else "Raw EasyEDA"
@@ -2678,8 +2732,39 @@ class LcscToIntLibApp(ctk.CTk):
         self.lbl_pin_safety.configure(text=pm.summary, text_color=col)
 
     def _render_symbol_preview_card(self) -> None:
+        self._sync_preview_card_mode()
         self._update_pin_safety_badge()
         pw = max(176, int(self._sym_card_width) - 16)
+        if self._is_user_contributed_preview_mode():
+            ph = max(136, min(285, int(self._comp_panel_height) - 94))
+            try:
+                fp = self.current_parsed_fp
+                if fp is None:
+                    self._sym_preview_ctk = None
+                    self.sym_preview_label.configure(
+                        image=None, text="Footprint Preview", text_color="#8C8C92"
+                    )
+                    return
+                has_geom = bool(
+                    getattr(fp, "pads", ()) or getattr(fp, "tracks", ()) or getattr(fp, "arcs", ())
+                )
+                if not has_geom:
+                    self._sym_preview_ctk = None
+                    self.sym_preview_label.configure(
+                        image=None, text="No PCB Footprint\n(Symbol Only)", text_color=STATUS_WARN
+                    )
+                    return
+                asset = preview_asset_from_parsed_footprint(fp, label=fp.name)
+                img = render_2d_footprint_preview(asset, pw, ph)
+                self._sym_preview_ctk = ctk.CTkImage(light_image=img, dark_image=img, size=img.size)
+                self.sym_preview_label.configure(image=self._sym_preview_ctk, text="")
+            except Exception as exc:
+                self._sym_preview_ctk = None
+                self.sym_preview_label.configure(
+                    image=None, text=f"Footprint error:\n{str(exc)[:42]}", text_color=STATUS_WARN
+                )
+            return
+
         ph = max(108, min(260, int(self._comp_panel_height) - 124))
         try:
             if self._symbol_source == "celestial":
@@ -3137,6 +3222,7 @@ class LcscToIntLibApp(ctk.CTk):
                 placeholder_text="LCSC Part # (e.g. C465406), URL, or MPN..."
             )
             self._set_status("Search source: LCSC Official Catalog", TEXT_SECONDARY)
+        self._render_symbol_preview_card()
 
     def _on_search_or_cancel(self) -> None:
         if self._is_fetching:
@@ -3518,8 +3604,14 @@ class LcscToIntLibApp(ctk.CTk):
             self.sym_preview_label.configure(image=None, text=f"Preview unavailable\n({str(exc)[:32]})")
             self.lbl_pin_safety.configure(text="EasyEDA preview unavailable", text_color=STATUS_WARN)
         else:
-            self.btn_sym_compare.configure(state="normal")
-            self._auto_select_symbol_for_current_part()
+            if meta.source == "user_contributed":
+                self._symbol_source = "easyeda"
+                self._selected_celestial_tpl = None
+                self._current_pin_map = None
+                self._render_symbol_preview_card()
+            else:
+                self.btn_sym_compare.configure(state="normal")
+                self._auto_select_symbol_for_current_part()
 
         # Clean 3D STEP status (without "(No PCB)")
         if bundle.step_bytes:
@@ -3563,7 +3655,7 @@ class LcscToIntLibApp(ctk.CTk):
 
         cel_tpl: CelestialTemplate | None = None
         cel_map: PinMappingResult | None = None
-        if self._symbol_source == "celestial":
+        if self._symbol_source == "celestial" and bundle.meta.source != "user_contributed":
             cel_tpl = self._selected_celestial_tpl or TEMPLATES_BY_LABEL.get(self.celestial_tpl_var.get())
             if cel_tpl is not None and self.current_parsed_sym is not None:
                 cel_map = self._current_pin_map or resolve_pin_mapping(
