@@ -73,6 +73,19 @@ class SearchHit:
     has_footprint: bool = True
 
 
+@dataclass
+class SearchPageResult:
+    hits: list[SearchHit]
+    page: int = 1
+    total_pages: int = 1
+    total_count: int = 0
+    source: str = "lcsc"
+
+    @property
+    def has_more(self) -> bool:
+        return self.page < self.total_pages
+
+
 def extract_easyeda_uuid(text: str) -> str | None:
     """Extract a 32-hex EasyEDA component UUID from raw text or an EasyEDA URL."""
     if not text:
@@ -498,11 +511,16 @@ def download_datasheet_bytes(datasheet_url: str, *, timeout: tuple[float, float]
     raise last_exc or RuntimeError("Failed to download datasheet PDF.")
 
 
-def search_lcsc_keyword(keyword: str, limit: int = 12) -> list[SearchHit]:
-    """Search EasyEDA/LCSC component catalog by MPN or keyword."""
+def search_lcsc_keyword(
+    keyword: str,
+    limit: int = 100,
+    *,
+    page: int = 1,
+) -> SearchPageResult:
+    """Search EasyEDA/LCSC component catalog by MPN or keyword with pagination."""
     query = keyword.strip()
     if not query:
-        return []
+        return SearchPageResult(hits=[], page=page, total_pages=1, total_count=0, source="lcsc")
     url = "https://easyeda.com/api/components/search"
     payload = {
         "type": 3,
@@ -510,8 +528,9 @@ def search_lcsc_keyword(keyword: str, limit: int = 12) -> list[SearchHit]:
         "wd": query,
         "returnListStyle": "classifyarr",
         "version": "6.4.19.5",
+        "page": max(1, int(page)),
     }
-    resp = requests.post(url, data=payload, headers=HEADERS, timeout=20)
+    resp = requests.post(url, data=payload, headers=HEADERS, timeout=(6, 18))
     resp.raise_for_status()
     data = resp.json()
     res = data.get("result") or {}
@@ -550,27 +569,41 @@ def search_lcsc_keyword(keyword: str, limit: int = 12) -> list[SearchHit]:
         hits.append(
             SearchHit(
                 lcsc_id=cid,
-                title=_clean_text(item.get("title") or cid),
+                title=_strip_cjk_parenthetical(_clean_text(item.get("title") or cid)) or _clean_text(item.get("title") or cid),
                 package=_clean_text(cp.get("package") or ""),
-                manufacturer=_clean_text(cp.get("Manufacturer") or ""),
+                manufacturer=_strip_cjk_parenthetical(_clean_text(cp.get("Manufacturer") or "")),
                 description=_clean_text(item.get("description") or ""),
+                source="lcsc",
             )
         )
         if len(hits) >= limit:
             break
-    return hits
+
+    total_pages = max(1, int(res.get("totalPage") or 1))
+    facets = res.get("facets") if isinstance(res.get("facets"), dict) else {}
+    total_count = int(facets.get("lcsc") or len(hits))
+    return SearchPageResult(
+        hits=hits,
+        page=max(1, int(page)),
+        total_pages=total_pages,
+        total_count=max(total_count, len(hits)),
+        source="lcsc",
+    )
 
 
 def search_user_contributed(
     keyword: str,
-    limit: int = 25,
+    limit: int = 100,
     *,
-    only_with_footprint: bool = True,
-) -> list[SearchHit]:
-    """Search EasyEDA community User Contributed components by keyword."""
+    page: int = 1,
+    only_with_footprint: bool = False,
+) -> SearchPageResult:
+    """Search EasyEDA community User Contributed components by keyword (100/page, paginated)."""
     query = keyword.strip()
     if not query:
-        return []
+        return SearchPageResult(
+            hits=[], page=page, total_pages=1, total_count=0, source="user_contributed"
+        )
     url = "https://easyeda.com/api/components/search"
     payload = {
         "type": 3,
@@ -579,6 +612,7 @@ def search_user_contributed(
         "returnListStyle": "classifyarr",
         "uid": "user",
         "version": "6.4.19.5",
+        "page": max(1, int(page)),
     }
     resp = requests.post(url, data=payload, headers=HEADERS, timeout=(6, 18))
     resp.raise_for_status()
@@ -593,8 +627,7 @@ def search_user_contributed(
     elif isinstance(lists, list):
         raw_items.extend(lists)
 
-    with_fp: list[SearchHit] = []
-    sym_only: list[SearchHit] = []
+    hits: list[SearchHit] = []
     seen_uuids: set[str] = set()
 
     for item in raw_items:
@@ -611,6 +644,9 @@ def search_user_contributed(
 
         has_fp = bool(_clean_text(hd.get("puuid")))
         pkg_name = _clean_text(cp.get("package") or "")
+        if only_with_footprint and not (has_fp or pkg_name):
+            continue
+
         owner = item.get("owner") if isinstance(item.get("owner"), dict) else {}
         contributor = _clean_text(owner.get("nickname") or owner.get("username") or "Community")
 
@@ -625,27 +661,37 @@ def search_user_contributed(
         raw_title = _clean_text(item.get("title") or cp.get("name") or uuid_val[:10])
         clean_title = _strip_cjk_parenthetical(raw_title) or raw_title
 
-        hit = SearchHit(
-            lcsc_id=cid,
-            title=clean_title,
-            package=pkg_name,
-            manufacturer=_clean_text(cp.get("Manufacturer") or ""),
-            description=_clean_text(item.get("description") or ""),
-            source="user_contributed",
-            uuid=uuid_val,
-            contributor=contributor,
-            has_footprint=has_fp,
+        hits.append(
+            SearchHit(
+                lcsc_id=cid,
+                title=clean_title,
+                package=pkg_name,
+                manufacturer=_clean_text(cp.get("Manufacturer") or ""),
+                description=_clean_text(item.get("description") or ""),
+                source="user_contributed",
+                uuid=uuid_val,
+                contributor=contributor,
+                has_footprint=has_fp or bool(pkg_name),
+            )
         )
-        if has_fp:
-            with_fp.append(hit)
-        else:
-            sym_only.append(hit)
+        if len(hits) >= limit:
+            break
 
-    if only_with_footprint:
-        combined = with_fp if with_fp else sym_only
-    else:
-        combined = with_fp + sym_only
-    return combined[:limit]
+    total_pages = max(1, int(res.get("totalPage") or 1))
+    facets = res.get("facets") if isinstance(res.get("facets"), dict) else {}
+    raw_total = facets.get("user") or facets.get("all") or (len(hits) * total_pages)
+    try:
+        total_count = int(raw_total)
+    except (TypeError, ValueError):
+        total_count = len(hits)
+
+    return SearchPageResult(
+        hits=hits,
+        page=max(1, int(page)),
+        total_pages=total_pages,
+        total_count=max(total_count, len(hits)),
+        source="user_contributed",
+    )
 
 
 def fetch_user_component(

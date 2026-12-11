@@ -17,7 +17,7 @@ import tkinter as tk
 import webbrowser
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog
+from tkinter import filedialog, ttk
 
 import customtkinter as ctk
 import requests
@@ -58,6 +58,7 @@ from lcsc_api import (
     ComponentBundle,
     FetchCancelledError,
     SearchHit,
+    SearchPageResult,
     extract_easyeda_uuid,
     extract_lcsc_id,
     fetch_component,
@@ -1040,7 +1041,7 @@ class LcscToIntLibApp(ctk.CTk):
         )
         self.search_source_menu.grid(row=0, column=0, padx=(0, 6))
 
-        self.uc_fp_only_var = ctk.BooleanVar(value=True)
+        self.uc_fp_only_var = ctk.BooleanVar(value=False)
         self.uc_fp_only_chk = ctk.CTkCheckBox(
             search_row,
             text="FP Only",
@@ -1121,7 +1122,15 @@ class LcscToIntLibApp(ctk.CTk):
         )
         self.refresh_btn.grid(row=0, column=5)
 
-        self._hit_row_buttons: list[tuple[ctk.CTkButton, str]] = []
+        self._search_hits_data: list[SearchHit] = []
+        self._search_hits_by_iid: dict[str, SearchHit] = {}
+        self._search_last_keyword: str = ""
+        self._search_last_source: str = "lcsc"
+        self._search_cur_page: int = 1
+        self._search_total_pages: int = 1
+        self._search_total_count: int = 0
+        self._suppress_tree_select: bool = False
+
         self.hits_container = ctk.CTkFrame(
             search_body,
             fg_color=BG_INPUT,
@@ -1131,19 +1140,33 @@ class LcscToIntLibApp(ctk.CTk):
         )
         self.hits_container.grid_columnconfigure(0, weight=1)
 
-        hits_hdr = ctk.CTkFrame(self.hits_container, fg_color=BG_HEADER, corner_radius=0, height=22)
+        hits_hdr = ctk.CTkFrame(self.hits_container, fg_color=BG_HEADER, corner_radius=0, height=24)
         hits_hdr.grid(row=0, column=0, sticky="ew")
         hits_hdr.grid_propagate(False)
         hits_hdr.grid_columnconfigure(0, weight=1)
 
         self.hits_hdr_lbl = ctk.CTkLabel(
             hits_hdr,
-            text="Search Results — click any item to preview",
+            text="Search Results — click or use ↑/↓ to preview",
             font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
             text_color=TEXT_SECONDARY,
             anchor="w",
         )
         self.hits_hdr_lbl.grid(row=0, column=0, padx=8, sticky="w")
+
+        self.btn_hits_more = ctk.CTkButton(
+            hits_hdr,
+            text="+ Load More",
+            width=82,
+            height=18,
+            corner_radius=1,
+            fg_color=ALTIUM_BLUE,
+            hover_color=ALTIUM_BLUE_HOVER,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family=FONT_UI, size=9, weight="bold"),
+            command=self._load_more_search_results,
+        )
+        # Packed/gridded dynamically when more pages exist
 
         ctk.CTkButton(
             hits_hdr,
@@ -1156,17 +1179,76 @@ class LcscToIntLibApp(ctk.CTk):
             text_color=TEXT_PRIMARY,
             font=ctk.CTkFont(family=FONT_UI, size=9),
             command=self._hide_hits,
-        ).grid(row=0, column=1, padx=4, pady=2)
+        ).grid(row=0, column=2, padx=(4, 4), pady=3)
 
-        self.hits_frame = ctk.CTkScrollableFrame(
-            self.hits_container,
-            height=112,
-            corner_radius=0,
-            fg_color=BG_INPUT,
-            border_width=0,
+        # Styled Altium Dark Gray ttk.Treeview table (fast for 100-500+ results!)
+        tv_style = ttk.Style(self)
+        try:
+            tv_style.theme_use("clam")
+        except Exception:
+            pass
+        tv_style.configure(
+            "Altium.Treeview",
+            background=BG_INPUT,
+            fieldbackground=BG_INPUT,
+            foreground=TEXT_PRIMARY,
+            borderwidth=0,
+            relief="flat",
+            rowheight=23,
+            font=(FONT_UI, 9),
         )
-        self.hits_frame.grid(row=1, column=0, sticky="ew")
-        self.hits_frame.grid_columnconfigure(0, weight=1)
+        tv_style.map(
+            "Altium.Treeview",
+            background=[("selected", ALTIUM_BLUE)],
+            foreground=[("selected", "#FFFFFF")],
+        )
+        tv_style.configure(
+            "Altium.Treeview.Heading",
+            background=BG_HEADER,
+            foreground="#FFFFFF",
+            borderwidth=1,
+            relief="flat",
+            font=(FONT_UI, 9, "bold"),
+        )
+        tv_style.map(
+            "Altium.Treeview.Heading",
+            background=[("active", BG_BTN_HOVER)],
+        )
+        tv_style.configure(
+            "Altium.Vertical.TScrollbar",
+            background=BG_BTN,
+            troughcolor=BG_INPUT,
+            bordercolor=BG_INPUT,
+            arrowcolor=TEXT_SECONDARY,
+            relief="flat",
+        )
+
+        tree_wrap = tk.Frame(self.hits_container, bg=BG_INPUT, bd=0, highlightthickness=0)
+        tree_wrap.grid(row=1, column=0, sticky="nsew")
+        tree_wrap.grid_columnconfigure(0, weight=1)
+        tree_wrap.grid_rowconfigure(0, weight=1)
+
+        self.hits_tree = ttk.Treeview(
+            tree_wrap,
+            columns=("c1", "c2", "c3", "c4"),
+            show="headings",
+            height=6,
+            selectmode="browse",
+            style="Altium.Treeview",
+        )
+        self.hits_tree.grid(row=0, column=0, sticky="nsew")
+        self.hits_tree.tag_configure("even", background=BG_INPUT, foreground=TEXT_PRIMARY)
+        self.hits_tree.tag_configure("odd", background=BG_ROW_ALT, foreground=TEXT_PRIMARY)
+        self.hits_tree.bind("<<TreeviewSelect>>", self._on_hits_tree_select)
+
+        hits_vscroll = ttk.Scrollbar(
+            tree_wrap,
+            orient="vertical",
+            command=self.hits_tree.yview,
+            style="Altium.Vertical.TScrollbar",
+        )
+        hits_vscroll.grid(row=0, column=1, sticky="ns")
+        self.hits_tree.configure(yscrollcommand=hits_vscroll.set)
 
         # 2. Component Properties Section (resizable height via unified Altium Blue slider)
         comp_outer, comp_body = self._make_section(parent, "Component Properties")
@@ -3319,113 +3401,205 @@ class LcscToIntLibApp(ctk.CTk):
         else:
             self._start_keyword_search(query)
 
-    def _start_keyword_search(self, keyword: str) -> None:
+    def _start_keyword_search(self, keyword: str, *, page: int = 1, append: bool = False) -> None:
         self._fetch_seq += 1
         seq = self._fetch_seq
         self._is_fetching = True
-        self._set_busy(True, f"Searching LCSC for '{keyword}'...", fetching=True)
+        msg = (
+            f"Loading page {page} of LCSC results for '{keyword}'..."
+            if append
+            else f"Searching LCSC for '{keyword}'..."
+        )
+        self._set_busy(True, msg, fetching=True)
 
         def worker() -> None:
             try:
-                hits = search_lcsc_keyword(keyword, limit=12)
-                self.after(0, lambda s=seq, h=hits: self._on_keyword_hits(s, keyword, h))
+                page_res = search_lcsc_keyword(keyword, limit=100, page=page)
+                self.after(
+                    0,
+                    lambda s=seq, r=page_res: self._on_keyword_hits(s, keyword, r, append=append),
+                )
             except Exception as exc:
                 err_msg = f"Search failed: {exc}"
                 self.after(0, lambda s=seq, m=err_msg: self._on_fetch_error(s, m))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _start_user_keyword_search(self, keyword: str) -> None:
+    def _start_user_keyword_search(
+        self, keyword: str, *, page: int = 1, append: bool = False
+    ) -> None:
         self._fetch_seq += 1
         seq = self._fetch_seq
         fp_only = bool(self.uc_fp_only_var.get())
         self._is_fetching = True
-        self._set_busy(True, f"Searching EasyEDA User Contributed for '{keyword}'...", fetching=True)
+        msg = (
+            f"Loading page {page} of User Contributed results for '{keyword}'..."
+            if append
+            else f"Searching EasyEDA User Contributed for '{keyword}'..."
+        )
+        self._set_busy(True, msg, fetching=True)
 
         def worker() -> None:
             try:
-                hits = search_user_contributed(
-                    keyword, limit=25, only_with_footprint=fp_only
+                page_res = search_user_contributed(
+                    keyword, limit=100, page=page, only_with_footprint=fp_only
                 )
-                self.after(0, lambda s=seq, h=hits: self._on_keyword_hits(s, keyword, h))
+                self.after(
+                    0,
+                    lambda s=seq, r=page_res: self._on_keyword_hits(s, keyword, r, append=append),
+                )
             except Exception as exc:
                 err_msg = f"User Contributed search failed: {exc}"
                 self.after(0, lambda s=seq, m=err_msg: self._on_fetch_error(s, m))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_keyword_hits(self, seq: int, keyword: str, hits: list[SearchHit]) -> None:
+    def _load_more_search_results(self) -> None:
+        if not self._search_last_keyword or self._search_cur_page >= self._search_total_pages:
+            return
+        if self._is_fetching:
+            self._cancel_active_fetch(silent=True)
+        next_page = self._search_cur_page + 1
+        if self._search_last_source == "user_contributed":
+            self._start_user_keyword_search(self._search_last_keyword, page=next_page, append=True)
+        else:
+            self._start_keyword_search(self._search_last_keyword, page=next_page, append=True)
+
+    def _configure_hits_tree_columns(self, source: str) -> None:
+        if source == "user_contributed":
+            cols = [
+                ("c1", "Title (PartNO)", 280, "w", True),
+                ("c2", "Footprint", 240, "w", True),
+                ("c3", "Type", 64, "center", False),
+                ("c4", "Owner", 160, "w", True),
+            ]
+        else:
+            cols = [
+                ("c1", "LCSC Part #", 108, "w", False),
+                ("c2", "Title", 300, "w", True),
+                ("c3", "Footprint", 190, "w", True),
+                ("c4", "Manufacturer", 160, "w", True),
+            ]
+        for cid, heading, width, anchor, stretch in cols:
+            self.hits_tree.heading(cid, text=heading, anchor=anchor)
+            self.hits_tree.column(cid, width=width, minwidth=54, anchor=anchor, stretch=stretch)
+
+    def _on_keyword_hits(
+        self,
+        seq: int,
+        keyword: str,
+        page_res: SearchPageResult,
+        *,
+        append: bool = False,
+    ) -> None:
         if seq != self._fetch_seq:
             return
         self._is_fetching = False
         self._set_busy(False)
-        for widget in self.hits_frame.winfo_children():
-            widget.destroy()
-        self._hit_row_buttons.clear()
 
-        if not hits:
+        hits = page_res.hits
+        self._search_last_keyword = keyword
+        self._search_last_source = page_res.source
+        self._search_cur_page = page_res.page
+        self._search_total_pages = page_res.total_pages
+        self._search_total_count = page_res.total_count
+
+        if not append:
+            self._suppress_tree_select = True
+            try:
+                for iid in self.hits_tree.get_children():
+                    self.hits_tree.delete(iid)
+            finally:
+                self._suppress_tree_select = False
+            self._search_hits_data.clear()
+            self._search_hits_by_iid.clear()
+            self._configure_hits_tree_columns(page_res.source)
+
+        if not hits and not self._search_hits_data:
             self._hide_hits()
             self._set_status(f"No matches for '{keyword}'", STATUS_WARN)
             return
 
-        src_lbl = "User Contributed" if hits[0].source == "user_contributed" else "LCSC"
-        self.hits_hdr_lbl.configure(
-            text=f"Search Results ({len(hits)} {src_lbl}) — click any item to preview before downloading"
-        )
-        self.hits_container.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="ew")
-        for idx, hit in enumerate(hits):
-            bg = BG_PANEL if idx % 2 == 0 else BG_ROW_ALT
+        existing_keys = {
+            (h.uuid if h.source == "user_contributed" else h.lcsc_id)
+            for h in self._search_hits_data
+        }
+        start_idx = len(self._search_hits_data)
+        added = 0
+        for hit in hits:
+            dedup_key = hit.uuid if hit.source == "user_contributed" else hit.lcsc_id
+            if dedup_key and dedup_key in existing_keys:
+                continue
+            existing_keys.add(dedup_key)
+            idx = start_idx + added
+            iid = f"r{idx}"
+            tag = "even" if idx % 2 == 0 else "odd"
             if hit.source == "user_contributed":
-                badge = "[FP] " if hit.has_footprint else "[Sym]"
-                pkg_txt = hit.package or "No Footprint"
-                by_txt = f"by {hit.contributor}" if hit.contributor else ""
-                row_text = f" {badge}  {hit.title}   ({pkg_txt})   {by_txt}"
-                cmd = lambda h=hit, i=idx: self._select_user_hit(h, row_idx=i)
+                vals = (
+                    hit.title,
+                    hit.package or "—",
+                    "FP" if hit.has_footprint else "Sym",
+                    hit.contributor or "Community",
+                )
             else:
-                row_text = f" {hit.lcsc_id:<11}  {hit.title}   ({hit.package or '-'})"
-                cmd = lambda c=hit.lcsc_id, i=idx: self._select_hit(c, row_idx=i)
-            row_btn = ctk.CTkButton(
-                self.hits_frame,
-                text=row_text,
-                anchor="w",
-                height=24,
-                corner_radius=1,
-                fg_color=bg,
-                hover_color=ALTIUM_BLUE_HOVER,
-                text_color=TEXT_PRIMARY,
-                font=ctk.CTkFont(family=FONT_MONO, size=11),
-                command=cmd,
-            )
-            row_btn.grid(row=idx, column=0, pady=1, sticky="ew")
-            self._hit_row_buttons.append((row_btn, bg))
+                vals = (
+                    hit.lcsc_id,
+                    hit.title,
+                    hit.package or "—",
+                    hit.manufacturer or "—",
+                )
+            self.hits_tree.insert("", "end", iid=iid, values=vals, tags=(tag,))
+            self._search_hits_data.append(hit)
+            self._search_hits_by_iid[iid] = hit
+            added += 1
 
+        total_loaded = len(self._search_hits_data)
+        src_lbl = "User Contributed" if page_res.source == "user_contributed" else "LCSC"
+        total_txt = (
+            "999+"
+            if page_res.total_count >= 999 or page_res.total_pages >= 10
+            else str(max(total_loaded, page_res.total_count))
+        )
+        self.hits_hdr_lbl.configure(
+            text=(
+                f"Search Results — {total_loaded} loaded (of {total_txt} {src_lbl}, "
+                f"Page {page_res.page}/{page_res.total_pages})  •  Click or ↑/↓ to preview"
+            )
+        )
+        if page_res.has_more:
+            self.btn_hits_more.grid(row=0, column=1, padx=(4, 0), pady=3)
+        else:
+            self.btn_hits_more.grid_forget()
+
+        self.hits_container.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="ew")
         self._set_status(
-            f"Found {len(hits)} {src_lbl} parts for '{keyword}' — click an item to preview",
+            f"Loaded {total_loaded} {src_lbl} parts for '{keyword}' — click any row to preview",
             TEXT_PRIMARY,
         )
 
-    def _highlight_hit_row(self, active_idx: int) -> None:
-        for i, (btn, default_bg) in enumerate(self._hit_row_buttons):
-            if not btn.winfo_exists():
-                continue
-            if i == active_idx:
-                btn.configure(fg_color=ALTIUM_BLUE, text_color="#FFFFFF")
-            else:
-                btn.configure(fg_color=default_bg, text_color=TEXT_PRIMARY)
+    def _on_hits_tree_select(self, _event=None) -> None:
+        if self._suppress_tree_select:
+            return
+        sel = self.hits_tree.selection()
+        if not sel:
+            return
+        hit = self._search_hits_by_iid.get(sel[0])
+        if hit is None:
+            return
+        if hit.source == "user_contributed":
+            self._select_user_hit(hit)
+        else:
+            self._select_hit(hit.lcsc_id)
 
-    def _select_hit(self, lcsc_id: str, row_idx: int | None = None) -> None:
+    def _select_hit(self, lcsc_id: str) -> None:
         if self._is_fetching:
             self._cancel_active_fetch(silent=True)
-        if row_idx is not None:
-            self._highlight_hit_row(row_idx)
         self._last_auto_lcsc = lcsc_id
         self._start_fetch_lcsc(lcsc_id)
 
-    def _select_user_hit(self, hit: SearchHit, row_idx: int | None = None) -> None:
+    def _select_user_hit(self, hit: SearchHit) -> None:
         if self._is_fetching:
             self._cancel_active_fetch(silent=True)
-        if row_idx is not None:
-            self._highlight_hit_row(row_idx)
         self._start_fetch_user_component(hit.uuid, label=hit.title)
 
     def _hide_hits(self) -> None:
