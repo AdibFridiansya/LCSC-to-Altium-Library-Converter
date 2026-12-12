@@ -10,6 +10,7 @@ import ctypes
 import io
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -529,6 +530,7 @@ class LcscToIntLibApp(ctk.CTk):
         self._active_http_session: requests.Session | None = None
         self._is_fetching = False
         self._closing = False
+        self._ui_queue: queue.SimpleQueue = queue.SimpleQueue()
         self._preview_pane_width = max(190, min(540, int(self.cfg.get("preview_pane_width", 295))))
         self._sym_card_width = max(224, min(420, int(self.cfg.get("sym_card_width", 244))))
         self._comp_panel_height = max(232, min(380, int(self.cfg.get("comp_panel_height", 240))))
@@ -557,6 +559,7 @@ class LcscToIntLibApp(ctk.CTk):
         self._build_ui()
         self._switch_tab("search")
         self._init_clipboard_baseline()
+        self.after(25, self._pump_ui_queue)
         self.after(650, self._poll_clipboard)
         threading.Thread(target=prune_celestial_cache, daemon=True).start()
 
@@ -702,13 +705,49 @@ class LcscToIntLibApp(ctk.CTk):
         except Exception:
             pass
 
-    def _safe_after(self, delay_ms: int, fn) -> None:
-        """Schedule a Tk callback safely, ignoring closed/destroyed window states."""
+    def _pump_ui_queue(self) -> None:
+        """Drain callbacks posted from background worker threads safely on the Tk main thread."""
         if self._closing:
             return
         try:
-            if self.winfo_exists():
-                self.after(delay_ms, fn)
+            while True:
+                fn = self._ui_queue.get_nowait()
+                try:
+                    if not self._closing and self.winfo_exists():
+                        fn()
+                except Exception:
+                    pass
+        except queue.Empty:
+            pass
+        finally:
+            if not self._closing:
+                try:
+                    self.after(25, self._pump_ui_queue)
+                except Exception:
+                    pass
+
+    def _safe_after(self, delay_ms: int, fn) -> None:
+        """Schedule a UI callback safely from any thread (never touches Tk from worker threads)."""
+        if self._closing:
+            return
+        if threading.current_thread() is not threading.main_thread():
+            if delay_ms <= 0:
+                self._ui_queue.put(fn)
+            else:
+                self._ui_queue.put(lambda d=delay_ms, f=fn: self._safe_after(d, f))
+            return
+
+        def _guarded() -> None:
+            if self._closing:
+                return
+            try:
+                if self.winfo_exists():
+                    fn()
+            except Exception:
+                pass
+
+        try:
+            self.after(delay_ms, _guarded)
         except Exception:
             pass
 
@@ -2119,10 +2158,10 @@ class LcscToIntLibApp(ctk.CTk):
         def worker() -> None:
             try:
                 asset = load_preview_from_intlib(intlib_path)
-                self.after(0, lambda: self._on_preview_loaded(asset))
+                self._safe_after(0, lambda: self._on_preview_loaded(asset))
             except Exception as exc:
                 err_msg = str(exc)
-                self.after(0, lambda m=err_msg: self._on_preview_error(m))
+                self._safe_after(0, lambda m=err_msg: self._on_preview_error(m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2477,7 +2516,7 @@ class LcscToIntLibApp(ctk.CTk):
 
         def worker() -> None:
             infos = [inspect_intlib(p) for p in to_inspect]
-            self.after(0, lambda: self._on_intlibs_inspected(infos))
+            self._safe_after(0, lambda: self._on_intlibs_inspected(infos))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2631,7 +2670,7 @@ class LcscToIntLibApp(ctk.CTk):
         )
 
         def on_progress(frac: float, msg: str) -> None:
-            self.after(0, lambda f=frac, m=msg: self._on_integrate_progress(f, m))
+            self._safe_after(0, lambda f=frac, m=msg: self._on_integrate_progress(f, m))
 
         def worker() -> None:
             try:
@@ -2641,9 +2680,9 @@ class LcscToIntLibApp(ctk.CTk):
                     custom_name,
                     progress=on_progress,
                 )
-                self.after(0, lambda: self._on_integrate_done(res))
+                self._safe_after(0, lambda: self._on_integrate_done(res))
             except Exception as exc:
-                self.after(0, lambda e=str(exc): self._on_integrate_error(e))
+                self._safe_after(0, lambda e=str(exc): self._on_integrate_error(e))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2833,12 +2872,6 @@ class LcscToIntLibApp(ctk.CTk):
         self._symbol_source = source
         self._sym_fetch_seq += 1  # Invalidate any in-flight Celestial fetch from an earlier state
         self._refresh_symbol_buttons()
-        if self.current_bundle is None:
-            self.lbl_pin_safety.configure(
-                text="Celestial symbol" if source == "celestial" else "EasyEDA symbol",
-                text_color=TEXT_MUTED,
-            )
-            return
         if source == "celestial":
             tpl = (
                 self._selected_celestial_tpl
@@ -2847,7 +2880,11 @@ class LcscToIntLibApp(ctk.CTk):
             )
             self._activate_celestial_template(tpl)
         else:
-            self._render_symbol_preview_card()
+            if self.current_bundle is None or self.current_easyeda_sym is None:
+                self._set_sym_preview_image(None, text="Symbol Preview", text_color="#808078")
+                self.lbl_pin_safety.configure(text="EasyEDA symbol", text_color=TEXT_MUTED)
+            else:
+                self._render_symbol_preview_card()
 
     def _on_celestial_template_selected(self, label: str) -> None:
         tpl = TEMPLATES_BY_LABEL.get(label)
@@ -2855,10 +2892,6 @@ class LcscToIntLibApp(ctk.CTk):
             return
         self._symbol_source = "celestial"
         self._refresh_symbol_buttons()
-        if self.current_bundle is None:
-            self._selected_celestial_tpl = tpl
-            self.lbl_pin_safety.configure(text=f"Celestial: {tpl.label}", text_color=TEXT_SECONDARY)
-            return
         self._activate_celestial_template(tpl)
 
     def _auto_select_symbol_for_current_part(self) -> None:
@@ -2922,7 +2955,7 @@ class LcscToIntLibApp(ctk.CTk):
                 pass
 
         # Otherwise fetch from official Celestial GitHub off the UI thread
-        self.sym_preview_label.configure(image=None, text=f"Loading {tpl.label}...")
+        self._set_sym_preview_image(None, text=f"Loading {tpl.label}...", text_color="#808078")
 
         def worker() -> None:
             try:
@@ -2949,7 +2982,7 @@ class LcscToIntLibApp(ctk.CTk):
         if seq != self._sym_fetch_seq:
             return
         self.current_celestial_sym = None
-        self.sym_preview_label.configure(image=None, text="Load failed")
+        self._set_sym_preview_image(None, text="Load failed", text_color=STATUS_ERR)
         self.lbl_pin_safety.configure(text=f"Fetch error: {msg[:38]}", text_color=STATUS_ERR)
 
     def _is_user_contributed_preview_mode(self) -> bool:
@@ -3008,6 +3041,27 @@ class LcscToIntLibApp(ctk.CTk):
         col = STATUS_OK if pm.severity == "ok" else (STATUS_WARN if pm.severity == "warn" else STATUS_ERR)
         self.lbl_pin_safety.configure(text=pm.summary, text_color=col)
 
+    def _set_sym_preview_image(
+        self,
+        pil_img: Image.Image | None,
+        *,
+        text: str = "",
+        text_color: str = "#808078",
+    ) -> None:
+        """Safely swap or clear the CTkImage on sym_preview_label without pyimage GC errors."""
+        if pil_img is None:
+            try:
+                self.sym_preview_label._label.configure(image="")
+            except Exception:
+                pass
+            self.sym_preview_label.configure(image=None, text=text, text_color=text_color)
+            self._sym_preview_ctk = None
+            return
+        # Keep old self._sym_preview_ctk alive until Tk has switched to new_img!
+        new_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=pil_img.size)
+        self.sym_preview_label.configure(image=new_img, text="")
+        self._sym_preview_ctk = new_img
+
     def _render_symbol_preview_card(self) -> None:
         self._sync_preview_card_mode()
         self._update_pin_safety_badge()
@@ -3017,28 +3071,22 @@ class LcscToIntLibApp(ctk.CTk):
             try:
                 fp = self.current_parsed_fp
                 if fp is None:
-                    self._sym_preview_ctk = None
-                    self.sym_preview_label.configure(
-                        image=None, text="Footprint Preview", text_color="#8C8C92"
-                    )
+                    self._set_sym_preview_image(None, text="Footprint Preview", text_color="#8C8C92")
                     return
                 has_geom = bool(
                     getattr(fp, "pads", ()) or getattr(fp, "tracks", ()) or getattr(fp, "arcs", ())
                 )
                 if not has_geom:
-                    self._sym_preview_ctk = None
-                    self.sym_preview_label.configure(
-                        image=None, text="No PCB Footprint\n(Symbol Only)", text_color=STATUS_WARN
+                    self._set_sym_preview_image(
+                        None, text="No PCB Footprint\n(Symbol Only)", text_color=STATUS_WARN
                     )
                     return
                 asset = preview_asset_from_parsed_footprint(fp, label=fp.name)
                 img = render_2d_footprint_preview(asset, pw, ph)
-                self._sym_preview_ctk = ctk.CTkImage(light_image=img, dark_image=img, size=img.size)
-                self.sym_preview_label.configure(image=self._sym_preview_ctk, text="")
+                self._set_sym_preview_image(img)
             except Exception as exc:
-                self._sym_preview_ctk = None
-                self.sym_preview_label.configure(
-                    image=None, text=f"Footprint error:\n{str(exc)[:42]}", text_color=STATUS_WARN
+                self._set_sym_preview_image(
+                    None, text=f"Footprint error:\n{str(exc)[:42]}", text_color=STATUS_WARN
                 )
             return
 
@@ -3048,7 +3096,7 @@ class LcscToIntLibApp(ctk.CTk):
                 sym = self.current_celestial_sym
                 tpl = self._selected_celestial_tpl
                 if sym is None or tpl is None:
-                    self.sym_preview_label.configure(image=None, text="Select symbol")
+                    self._set_sym_preview_image(None, text="Select symbol", text_color="#808078")
                     return
                 pm = self._current_pin_map.pin_map if (self._current_pin_map and self._current_pin_map.ok) else None
                 badge_col = (
@@ -3068,7 +3116,7 @@ class LcscToIntLibApp(ctk.CTk):
             else:
                 sym = self.current_easyeda_sym
                 if sym is None:
-                    self.sym_preview_label.configure(image=None, text="No Symbol")
+                    self._set_sym_preview_image(None, text="No Symbol", text_color="#808078")
                     return
                 img = render_symbol_preview(
                     sym,
@@ -3078,11 +3126,11 @@ class LcscToIntLibApp(ctk.CTk):
                     badge_color=(72, 72, 78),
                 )
 
-            self._sym_preview_ctk = ctk.CTkImage(light_image=img, dark_image=img, size=img.size)
-            self.sym_preview_label.configure(image=self._sym_preview_ctk, text="")
+            self._set_sym_preview_image(img)
         except Exception as exc:
-            self._sym_preview_ctk = None
-            self.sym_preview_label.configure(image=None, text=f"Preview error:\n{str(exc)[:42]}")
+            self._set_sym_preview_image(
+                None, text=f"Preview error:\n{str(exc)[:42]}", text_color=STATUS_WARN
+            )
 
     def _open_symbol_compare_dialog(self) -> None:
         """Open Full Celestial Library Browser (7,800+ symbols) & Side-by-Side Symbol Compare."""
@@ -3718,7 +3766,7 @@ class LcscToIntLibApp(ctk.CTk):
                 )
             except Exception as exc:
                 err_msg = f"Search failed: {exc}"
-                self.after(0, lambda s=seq, m=err_msg: self._on_fetch_error(s, m))
+                self._safe_after(0, lambda s=seq, m=err_msg: self._on_fetch_error(s, m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3747,7 +3795,7 @@ class LcscToIntLibApp(ctk.CTk):
                 )
             except Exception as exc:
                 err_msg = f"User Contributed search failed: {exc}"
-                self.after(0, lambda s=seq, m=err_msg: self._on_fetch_error(s, m))
+                self._safe_after(0, lambda s=seq, m=err_msg: self._on_fetch_error(s, m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3967,14 +4015,14 @@ class LcscToIntLibApp(ctk.CTk):
                 )
                 if cancel_ev.is_set():
                     return
-                self.after(0, lambda s=seq, b=bundle, m=metrics: self._on_component_loaded(b, m, seq=s))
+                self._safe_after(0, lambda s=seq, b=bundle, m=metrics: self._on_component_loaded(b, m, seq=s))
             except FetchCancelledError:
                 return
             except Exception as exc:
                 if cancel_ev.is_set():
                     return
                 err_msg = str(exc)
-                self.after(0, lambda s=seq, m=err_msg: self._on_fetch_error(s, m))
+                self._safe_after(0, lambda s=seq, m=err_msg: self._on_fetch_error(s, m))
             finally:
                 try:
                     http_sess.close()
@@ -4013,14 +4061,14 @@ class LcscToIntLibApp(ctk.CTk):
                 )
                 if cancel_ev.is_set():
                     return
-                self.after(0, lambda s=seq, b=bundle, m=metrics: self._on_component_loaded(b, m, seq=s))
+                self._safe_after(0, lambda s=seq, b=bundle, m=metrics: self._on_component_loaded(b, m, seq=s))
             except FetchCancelledError:
                 return
             except Exception as exc:
                 if cancel_ev.is_set():
                     return
                 err_msg = str(exc)
-                self.after(0, lambda s=seq, m=err_msg: self._on_fetch_error(s, m))
+                self._safe_after(0, lambda s=seq, m=err_msg: self._on_fetch_error(s, m))
             finally:
                 try:
                     http_sess.close()
