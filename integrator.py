@@ -339,6 +339,65 @@ def _sanitize_schlib_for_intlib(schlib: AltiumSchLib) -> None:
                     pass
 
 
+def _ensure_unique_ole_symbol_names(schlib_paths: Sequence[Path]) -> None:
+    """Ensure every symbol across extracted SchLibs is unique (case-insensitive) and <= 31 chars.
+
+    Microsoft OLE Compound Files (.SchLib / .IntLib) enforce a strict 31-character limit on
+    storage names. When AltiumSchLib.merge(..., handle_conflicts='rename') appends '_1'/'_2'
+    to an already 30-31 char symbol name, it exceeds 31 chars and raises ValueError.
+    Pre-deduplicating here keeps every name cleanly <= 31 chars and avoids merge crashes.
+    """
+    used: set[str] = set()
+    for p in schlib_paths:
+        slib = AltiumSchLib(p)
+        dirty = False
+        for sym in slib.symbols:
+            raw_name = _clean_cp1252(str(sym.name or "Component")) or "Component"
+            # Strip OLE-forbidden characters just in case
+            base = re.sub(r"[\\/:*?\"<>|!]", "_", raw_name).strip() or "Component"
+
+            # Prefer MPN if the truncated 31-char name collides (e.g. two Samsung capacitors)
+            candidate = base[:31].rstrip() or "Component"
+            if candidate.casefold() in used:
+                mpn = ""
+                for r in sym.raw_records:
+                    if isinstance(r, dict) and str(r.get("RECORD", "")) == "41":
+                        rn = str(r.get("Name", "")).casefold()
+                        if rn in ("manufacturer part number", "manufacturer part number 1"):
+                            mpn = _clean_cp1252(str(r.get("Text", "")))
+                            if mpn:
+                                break
+                if mpn:
+                    mpn_clean = re.sub(r"[\\/:*?\"<>|!]", "_", mpn).strip()
+                    if mpn_clean and mpn_clean[:31].casefold() not in used:
+                        candidate = mpn_clean[:31].rstrip()
+
+            if candidate.casefold() in used:
+                idx = 2
+                while True:
+                    suffix = f"_{idx}"
+                    trimmed = candidate[: 31 - len(suffix)].rstrip() or "Part"
+                    trial = f"{trimmed}{suffix}"
+                    if trial.casefold() not in used:
+                        candidate = trial
+                        break
+                    idx += 1
+
+            used.add(candidate.casefold())
+            if candidate != sym.name:
+                sym.name = candidate
+                if isinstance(sym.component_record, dict):
+                    sym.component_record["LibReference"] = candidate
+                    sym.component_record.pop("%UTF8%LibReference", None)
+                for r in sym.raw_records:
+                    if isinstance(r, dict) and str(r.get("RECORD", "")) == "1":
+                        r["LibReference"] = candidate
+                        r.pop("%UTF8%LibReference", None)
+                dirty = True
+        if dirty:
+            slib.save(p)
+
+
 def _sanitize_pcblib_for_intlib(pcblib: AltiumPcbLib) -> None:
     """Clean footprint descriptions in merged PcbLib so no '|' or non-CP1252 breaks IntLib."""
     for fp in pcblib.footprints:
@@ -412,6 +471,9 @@ def integrate_intlibs(
         staged_pcb = tmp_root / f"{lib_name}.PcbLib"
         staged_libpkg = tmp_root / f"{lib_name}.LibPkg"
         staged_intlib = tmp_root / f"{lib_name}.IntLib"
+
+        # Pre-deduplicate & enforce 31-char OLE storage limit across all SchLibs before merging
+        _ensure_unique_ole_symbol_names(extracted_schlibs)
 
         if len(extracted_schlibs) == 1:
             merged_sch = AltiumSchLib(extracted_schlibs[0])
