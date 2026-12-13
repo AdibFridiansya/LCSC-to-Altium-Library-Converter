@@ -75,6 +75,7 @@ from viewer3d import (
     preview_asset_from_parsed_footprint,
     render_2d_footprint_preview,
     render_3d_preview,
+    tessellate_step_to_mesh,
 )
 
 APP_DIR = Path(__file__).resolve().parent
@@ -549,6 +550,7 @@ class LcscToIntLibApp(ctk.CTk):
         self._last_auto_lcsc = ""
         self._history_count = 0
         self._preview_visible = False
+        self._preview_current_path: Path | None = None
         self._active_tab = "search"
 
         # Integrate tab state
@@ -1761,6 +1763,25 @@ class LcscToIntLibApp(ctk.CTk):
         self.sym_preview_label.place(relx=0.5, rely=0.5, anchor="center")
         self.sym_preview_label.bind("<Button-1>", self._on_preview_card_click)
 
+        # Compact 3D preview button pinned at bottom-left corner of preview box
+        self.btn_preview_3d = ctk.CTkButton(
+            self.sym_preview_box,
+            text="3D",
+            width=32,
+            height=20,
+            corner_radius=2,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            fg_color=BG_BTN,
+            hover_color=ALTIUM_BLUE,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
+            state="disabled",
+            command=self._open_3d_preview_for_current_bundle,
+        )
+        self.btn_preview_3d.place(relx=0.0, rely=1.0, x=5, y=-5, anchor="sw")
+        self.btn_preview_3d.lift()
+
         tpl_row = ctk.CTkFrame(sym_card, fg_color="transparent")
         self.sym_tpl_row = tpl_row
         tpl_row.grid(row=2, column=0, padx=5, pady=(0, 3), sticky="ew")
@@ -2151,6 +2172,7 @@ class LcscToIntLibApp(ctk.CTk):
             self.preview_pane.grid_forget()
 
     def _open_3d_preview_for_intlib(self, intlib_path: Path) -> None:
+        self._preview_current_path = intlib_path
         self._show_preview_pane()
         self.preview_pane.show_loading(intlib_path.stem)
         self._set_status(f"Loading 3D preview for {intlib_path.name}...", ALTIUM_BLUE_HOVER)
@@ -2159,6 +2181,47 @@ class LcscToIntLibApp(ctk.CTk):
             try:
                 asset = load_preview_from_intlib(intlib_path)
                 self._safe_after(0, lambda: self._on_preview_loaded(asset))
+            except Exception as exc:
+                err_msg = str(exc)
+                self._safe_after(0, lambda m=err_msg: self._on_preview_error(m))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_3d_preview_for_current_bundle(self) -> None:
+        """Preview the currently fetched component's 3D STEP & 2D footprint before exporting."""
+        bundle = self.current_bundle
+        if bundle is None:
+            return
+        meta = bundle.meta
+        parsed_fp = self.current_parsed_fp
+        step_bytes = bundle.step_bytes
+        try:
+            rot_z = float(self.rot_z_var.get().replace("°", "").strip() or 0.0)
+        except Exception:
+            rot_z = 0.0
+
+        self._preview_current_path = None
+        self._show_preview_pane()
+        self.preview_pane.show_loading(meta.title or meta.lcsc_id)
+        self._set_status(f"Loading 3D preview for {meta.title or meta.lcsc_id}...", ALTIUM_BLUE_HOVER)
+
+        def worker() -> None:
+            try:
+                base_asset = preview_asset_from_parsed_footprint(
+                    parsed_fp, label=meta.title or meta.lcsc_id
+                )
+                mesh_3d = None
+                if step_bytes:
+                    mesh_3d = tessellate_step_to_mesh(step_bytes, rot_z_deg=rot_z)
+                asset = PreviewAsset(
+                    footprint_name=base_asset.footprint_name or meta.package_name or meta.title,
+                    library_label=meta.title or meta.lcsc_id,
+                    mesh_3d=mesh_3d,
+                    pads_2d=base_asset.pads_2d,
+                    tracks_2d=base_asset.tracks_2d,
+                    arcs_2d=base_asset.arcs_2d,
+                )
+                self._safe_after(0, lambda a=asset: self._on_preview_loaded(a))
             except Exception as exc:
                 err_msg = str(exc)
                 self._safe_after(0, lambda m=err_msg: self._on_preview_error(m))
@@ -3061,6 +3124,8 @@ class LcscToIntLibApp(ctk.CTk):
         new_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=pil_img.size)
         self.sym_preview_label.configure(image=new_img, text="")
         self._sym_preview_ctk = new_img
+        if hasattr(self, "btn_preview_3d"):
+            self.btn_preview_3d.lift()
 
     def _render_symbol_preview_card(self) -> None:
         self._sync_preview_card_mode()
@@ -4187,6 +4252,23 @@ class LcscToIntLibApp(ctk.CTk):
             text="EasyEDA" if meta.source == "user_contributed" else "LCSC",
             state="normal" if meta.lcsc_url else "disabled",
         )
+        if bundle.step_bytes:
+            self.btn_preview_3d.configure(
+                text="3D",
+                state="normal",
+                fg_color=ALTIUM_BLUE,
+                hover_color=ALTIUM_BLUE_HOVER,
+                text_color="#FFFFFF",
+            )
+        else:
+            self.btn_preview_3d.configure(
+                text="2D",
+                state="normal",
+                fg_color=BG_BTN,
+                hover_color=ALTIUM_BLUE,
+                text_color=TEXT_PRIMARY,
+            )
+        self.btn_preview_3d.lift()
 
         out_name = suggested_intlib_filename(meta.title or meta.mpn, meta.lcsc_id)
         self.download_btn.configure(state="normal", text=f"Download  {out_name}")
@@ -4334,7 +4416,55 @@ class LcscToIntLibApp(ctk.CTk):
             text_color=TEXT_SECONDARY,
             font=ctk.CTkFont(family=FONT_UI, size=10),
             command=lambda p=res.intlib_path: self._reveal_in_explorer(p),
-        ).grid(row=0, column=4, padx=(0, 6), pady=3)
+        ).grid(row=0, column=4, padx=(0, 4), pady=3)
+
+        ctk.CTkButton(
+            row,
+            text="Delete",
+            width=50,
+            height=22,
+            corner_radius=2,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            fg_color=BG_BTN,
+            hover_color="#A83232",
+            text_color="#E58B8B",
+            font=ctk.CTkFont(family=FONT_UI, size=10),
+            command=lambda p=res.intlib_path, r=row: self._delete_recent_export(p, r),
+        ).grid(row=0, column=5, padx=(0, 6), pady=3)
+
+    def _delete_recent_export(self, intlib_path: Path, row_widget: ctk.CTkFrame) -> None:
+        """Delete the exported .IntLib file directly from disk and remove its Recent Exports row."""
+        try:
+            if intlib_path.exists():
+                intlib_path.unlink()
+        except PermissionError:
+            self._set_status(
+                f"Cannot delete {intlib_path.name} — file is open/locked in Altium Designer",
+                STATUS_ERR,
+            )
+            return
+        except Exception as exc:
+            self._set_status(f"Delete failed: {exc}", STATUS_ERR)
+            return
+
+        if self._preview_visible and self._preview_current_path == intlib_path:
+            self._preview_current_path = None
+            self._hide_preview_pane()
+
+        if row_widget.winfo_exists():
+            row_widget.destroy()
+
+        if not self.history_scroll.pack_slaves():
+            self.empty_hist_lbl = ctk.CTkLabel(
+                self.history_scroll,
+                text="No exports yet. Copy an LCSC part # (e.g. C465406) to begin.",
+                font=ctk.CTkFont(family=FONT_UI, size=11),
+                text_color=TEXT_MUTED,
+            )
+            self.empty_hist_lbl.pack(pady=18)
+
+        self._set_status(f"Deleted {intlib_path.name}", STATUS_WARN)
 
     # ------------------------------------------------------------------
     # Shared Helpers
