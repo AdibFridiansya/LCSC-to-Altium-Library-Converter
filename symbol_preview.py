@@ -404,9 +404,6 @@ def render_symbol_preview(
         draw.rounded_rectangle([bx0, by0, bx1, by1], radius=2 * ss, fill=badge_color)
         draw.text((bx0 + 5 * ss, by0 + 2 * ss), badge_text, fill=(255, 255, 255), font=b_font)
 
-    # Crisp 1px inner border
-    draw.rectangle([0, 0, w_px - 1, h_px - 1], outline=(185, 184, 174), width=ss)
-
     if ss > 1:
         return img.resize((width, height), Image.Resampling.LANCZOS)
     return img
