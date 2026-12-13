@@ -59,6 +59,7 @@ def _extract_fp_2d(fp) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list
         layer_val = int(layer_raw.value) if hasattr(layer_raw, "value") else int(layer_raw or 1)
         pads_2d.append(
             {
+                "name": str(getattr(pad, "designator", "") or ""),
                 "x": x,
                 "y": y,
                 "w": max(4.0, w),

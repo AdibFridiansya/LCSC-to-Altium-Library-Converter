@@ -3260,13 +3260,19 @@ class LcscToIntLibApp(ctk.CTk):
 
         cam_bar = ctk.CTkFrame(vp_body, fg_color="transparent")
         cam_bar.grid(row=0, column=0, padx=8, pady=(6, 4), sticky="ew")
-        cam_bar.grid_columnconfigure(4, weight=1)
+        cam_bar.grid_columnconfigure(5, weight=1)
 
         for c_i, (cam_lbl, yaw_v, pitch_v) in enumerate(
-            [("Iso", -38.0, 32.0), ("Top", 0.0, 89.0), ("Front", 0.0, 4.0), ("Side", -90.0, 4.0)]
+            [
+                ("Iso", -38.0, 32.0),
+                ("Top", 0.0, 89.0),
+                ("Bot", 0.0, -89.0),
+                ("Front", 0.0, 4.0),
+                ("Side", -90.0, 4.0),
+            ]
         ):
             ctk.CTkButton(
-                cam_bar, text=cam_lbl, width=48, height=22, corner_radius=2, border_width=1,
+                cam_bar, text=cam_lbl, width=44, height=22, corner_radius=2, border_width=1,
                 border_color=BORDER_INPUT, fg_color=BG_BTN, hover_color=ALTIUM_BLUE,
                 text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
                 command=lambda y=yaw_v, p=pitch_v: self._a3d_set_camera(y, p),
@@ -3276,7 +3282,7 @@ class LcscToIntLibApp(ctk.CTk):
             cam_bar, text="Drag: Rotate  •  Scroll: Zoom", anchor="e",
             font=ctk.CTkFont(family=FONT_MONO, size=10), text_color=TEXT_SECONDARY,
         )
-        self.lbl_a3d_dims.grid(row=0, column=4, sticky="e")
+        self.lbl_a3d_dims.grid(row=0, column=5, sticky="e")
 
         self.a3d_canvas = tk.Canvas(
             vp_body, bg="#222428", bd=0, highlightthickness=1,

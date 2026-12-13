@@ -827,76 +827,129 @@ def render_3d_with_footprint(
         q = (pt3 - scene_center) @ R_cam.T
         return (float(cx_px + q[0] * scale), float(cy_px - q[2] * scale), float(q[1]))
 
-    # 2. Draw translucent-looking dark green PCB substrate board at Z = 0
-    pad_margin = max(2.0, scene_radius * 0.18)
+    # 2. Build SOLID 1.6 mm thick FR4 PCB board (Z = 0.0 top surface down to Z = -1.6 mm bottom)
+    pcb_thick = 1.6
+    pad_margin = max(2.8, scene_radius * 0.25)
     bx0 = min(fp_xs) - pad_margin if fp_xs else -5.0
     bx1 = max(fp_xs) + pad_margin if fp_xs else 5.0
     by0 = min(fp_ys) - pad_margin if fp_ys else -5.0
     by1 = max(fp_ys) + pad_margin if fp_ys else 5.0
-    board_corners = [
-        np.array([bx0, by0, 0.0], dtype=np.float32),
-        np.array([bx1, by0, 0.0], dtype=np.float32),
-        np.array([bx1, by1, 0.0], dtype=np.float32),
-        np.array([bx0, by1, 0.0], dtype=np.float32),
-    ]
-    b_proj = [proj(c) for c in board_corners]
-    draw.polygon([(p[0], p[1]) for p in b_proj], fill=(24, 62, 38), outline=(45, 110, 68))
 
-    # 3. Draw 3D PCB pads on Z = 0 plane
-    for p in pads_2d:
-        px = p["x"] * mils_to_mm
-        py = p["y"] * mils_to_mm
-        hw = p["w"] * 0.5 * mils_to_mm
-        hh = p["h"] * 0.5 * mils_to_mm
-        is_th = p["hole"] > 0.1
-        col = (205, 172, 78) if is_th else (205, 70, 60)
-        if p["shape"] == 1:
-            n_seg = 12
-            ring = [
-                proj(np.array([px + hw * math.cos(2 * math.pi * k / n_seg), py + hh * math.sin(2 * math.pi * k / n_seg), 0.01], dtype=np.float32))
-                for k in range(n_seg)
-            ]
-            draw.polygon([(q[0], q[1]) for q in ring], fill=col)
+    # Helper to draw the solid 1.6mm FR4 board + top/bottom pads + silkscreen + pin numbers
+    def _draw_pcb_board_and_features() -> None:
+        # Subdivide board box faces cleanly into 6 faces (sorted by camera depth!)
+        p_t0 = np.array([bx0, by0, 0.0], dtype=np.float32)
+        p_t1 = np.array([bx1, by0, 0.0], dtype=np.float32)
+        p_t2 = np.array([bx1, by1, 0.0], dtype=np.float32)
+        p_t3 = np.array([bx0, by1, 0.0], dtype=np.float32)
+        p_b0 = np.array([bx0, by0, -pcb_thick], dtype=np.float32)
+        p_b1 = np.array([bx1, by0, -pcb_thick], dtype=np.float32)
+        p_b2 = np.array([bx1, by1, -pcb_thick], dtype=np.float32)
+        p_b3 = np.array([bx0, by1, -pcb_thick], dtype=np.float32)
+
+        board_faces = [
+            # (4 corners, fill RGB, outline RGB, is_top, is_bottom)
+            ([p_b0, p_b1, p_b2, p_b3], (20, 56, 34), (42, 92, 58), False, True),
+            ([p_t0, p_t1, p_b1, p_b0], (128, 120, 82), (92, 86, 58), False, False),
+            ([p_t1, p_t2, p_b2, p_b1], (112, 105, 72), (82, 76, 52), False, False),
+            ([p_t2, p_t3, p_b3, p_b2], (120, 112, 76), (88, 82, 55), False, False),
+            ([p_t3, p_t0, p_b0, p_b3], (136, 128, 88), (96, 90, 62), False, False),
+            ([p_t0, p_t1, p_t2, p_t3], (26, 76, 45), (56, 126, 78), True, False),
+        ]
+        face_items = []
+        for corners, fill_c, out_c, is_top, is_bot in board_faces:
+            pr = [proj(c) for c in corners]
+            avg_d = sum(q[2] for q in pr) / 4.0
+            face_items.append((avg_d, pr, fill_c, out_c, is_top, is_bot))
+        # Draw back-to-front by camera depth
+        face_items.sort(key=lambda x: x[0], reverse=True)
+
+        viewing_top = pitch_deg >= -2.0
+        for _d, pr, fill_c, out_c, is_top, is_bot in face_items:
+            draw.polygon([(q[0], q[1]) for q in pr], fill=fill_c, outline=out_c)
+            if is_top and viewing_top:
+                _draw_pads_and_silk(z_pad=0.02, z_silk=0.03, draw_silk=True, draw_labels=True)
+            elif is_bot and not viewing_top:
+                _draw_pads_and_silk(z_pad=-pcb_thick - 0.02, z_silk=-pcb_thick - 0.03, draw_silk=False, draw_labels=True)
+
+    def _draw_pads_and_silk(*, z_pad: float, z_silk: float, draw_silk: bool, draw_labels: bool) -> None:
+        # Pads
+        for p in pads_2d:
+            is_th = p["hole"] > 0.1
+            if not draw_silk and not is_th and p["layer"] != int(PcbLayer.BOTTOM):
+                continue
+            px = p["x"] * mils_to_mm
+            py = p["y"] * mils_to_mm
+            hw = p["w"] * 0.5 * mils_to_mm
+            hh = p["h"] * 0.5 * mils_to_mm
+            col = (212, 178, 80) if is_th else (210, 72, 62)
+            if p["shape"] == 1:
+                n_seg = 12
+                ring = [
+                    proj(np.array([px + hw * math.cos(2 * math.pi * k / n_seg), py + hh * math.sin(2 * math.pi * k / n_seg), z_pad], dtype=np.float32))
+                    for k in range(n_seg)
+                ]
+                draw.polygon([(q[0], q[1]) for q in ring], fill=col)
+            else:
+                rad = math.radians(p["rot"])
+                cr, sr = math.cos(rad), math.sin(rad)
+                rect_pts = []
+                for dx, dy in [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]:
+                    wx = px + dx * cr - dy * sr
+                    wy = py + dx * sr + dy * cr
+                    rect_pts.append(proj(np.array([wx, wy, z_pad], dtype=np.float32)))
+                draw.polygon([(q[0], q[1]) for q in rect_pts], fill=col)
+            if is_th:
+                hr = p["hole"] * 0.5 * mils_to_mm
+                ring_h = [
+                    proj(np.array([px + hr * math.cos(2 * math.pi * k / 10), py + hr * math.sin(2 * math.pi * k / 10), z_pad + (0.01 if z_pad > 0 else -0.01)], dtype=np.float32))
+                    for k in range(10)
+                ]
+                draw.polygon([(q[0], q[1]) for q in ring_h], fill=(22, 24, 28))
+            if draw_labels:
+                pname = str(p.get("name", "") or "").strip()
+                if pname:
+                    lp = proj(np.array([px, py, z_silk + (0.02 if z_silk > 0 else -0.02)], dtype=np.float32))
+                    lbl_col = (255, 240, 120) if pname == "1" else (235, 235, 240)
+                    draw.text((lp[0] + 4 * ss, lp[1] - 6 * ss), pname, fill=lbl_col)
+
+        if draw_silk:
+            for tr in tracks_2d:
+                p1 = proj(np.array([tr["x1"] * mils_to_mm, tr["y1"] * mils_to_mm, z_silk], dtype=np.float32))
+                p2 = proj(np.array([tr["x2"] * mils_to_mm, tr["y2"] * mils_to_mm, z_silk], dtype=np.float32))
+                draw.line((p1[0], p1[1], p2[0], p2[1]), fill=(238, 212, 74), width=max(1, ss))
+            for a in arcs_2d:
+                acx = a["cx"] * mils_to_mm
+                acy = a["cy"] * mils_to_mm
+                ar = a["r"] * mils_to_mm
+                sa = float(a["sa"])
+                ea = float(a["ea"])
+                sweep = (ea - sa) % 360.0
+                if sweep < 1.0:
+                    sweep = 360.0
+                n_steps = max(8, int(sweep / 15.0))
+                pts_arc = []
+                for k in range(n_steps + 1):
+                    ang = math.radians(sa + sweep * (k / n_steps))
+                    pts_arc.append(proj(np.array([acx + ar * math.cos(ang), acy + ar * math.sin(ang), z_silk], dtype=np.float32)))
+                if len(pts_arc) >= 2:
+                    draw.line([(q[0], q[1]) for q in pts_arc], fill=(238, 212, 74), width=max(1, ss))
+
+    # Helper to draw a subset of transformed 3D STEP triangles by mask
+    def _draw_mesh_subset(mask: np.ndarray | None) -> None:
+        if mv0 is None or mv1 is None or mv2 is None or mnorm is None or mrgb is None:
+            return
+        if mask is not None:
+            if not np.any(mask):
+                return
+            sv0, sv1, sv2, sn, sc = mv0[mask], mv1[mask], mv2[mask], mnorm[mask], mrgb[mask]
         else:
-            rad = math.radians(p["rot"])
-            cr, sr = math.cos(rad), math.sin(rad)
-            rect_pts = []
-            for dx, dy in [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]:
-                wx = px + dx * cr - dy * sr
-                wy = py + dx * sr + dy * cr
-                rect_pts.append(proj(np.array([wx, wy, 0.01], dtype=np.float32)))
-            draw.polygon([(q[0], q[1]) for q in rect_pts], fill=col)
-        if is_th:
-            hr = p["hole"] * 0.5 * mils_to_mm
-            ring_h = [
-                proj(np.array([px + hr * math.cos(2 * math.pi * k / 10), py + hr * math.sin(2 * math.pi * k / 10), 0.02], dtype=np.float32))
-                for k in range(10)
-            ]
-            draw.polygon([(q[0], q[1]) for q in ring_h], fill=(22, 24, 28))
+            sv0, sv1, sv2, sn, sc = mv0, mv1, mv2, mnorm, mrgb
 
-    # 4. Draw silkscreen tracks on Z = 0.02
-    for tr in tracks_2d:
-        p1 = proj(np.array([tr["x1"] * mils_to_mm, tr["y1"] * mils_to_mm, 0.02], dtype=np.float32))
-        p2 = proj(np.array([tr["x2"] * mils_to_mm, tr["y2"] * mils_to_mm, 0.02], dtype=np.float32))
-        draw.line((p1[0], p1[1], p2[0], p2[1]), fill=(230, 205, 70), width=max(1, ss))
-
-    # 5. Subtle XYZ origin gizmo at (0, 0, 0)
-    axis_len = max(1.5, scene_radius * 0.25)
-    o_pt = proj(np.array([0.0, 0.0, 0.03], dtype=np.float32))
-    for vec, col in [
-        (np.array([axis_len, 0.0, 0.03], dtype=np.float32), (225, 75, 75)),
-        (np.array([0.0, axis_len, 0.03], dtype=np.float32), (75, 210, 95)),
-        (np.array([0.0, 0.0, axis_len], dtype=np.float32), (70, 155, 240)),
-    ]:
-        ep = proj(vec)
-        draw.line((o_pt[0], o_pt[1], ep[0], ep[1]), fill=col, width=max(1, ss))
-
-    # 6. Draw transformed 3D STEP mesh with painter's algorithm
-    if mv0 is not None and mv1 is not None and mv2 is not None and mnorm is not None and mrgb is not None:
-        tv0 = (mv0 - scene_center) @ R_cam.T
-        tv1 = (mv1 - scene_center) @ R_cam.T
-        tv2 = (mv2 - scene_center) @ R_cam.T
-        tn = mnorm @ R_cam.T
+        tv0 = (sv0 - scene_center) @ R_cam.T
+        tv1 = (sv1 - scene_center) @ R_cam.T
+        tv2 = (sv2 - scene_center) @ R_cam.T
+        tn = sn @ R_cam.T
 
         depths = (tv0[:, 1] + tv1[:, 1] + tv2[:, 1]) / 3.0
         order = np.argsort(depths)[::-1]
@@ -908,7 +961,7 @@ def render_3d_with_footprint(
 
         d1 = np.abs(tn @ l1)
         d2 = np.abs(tn @ l2)
-        shade = np.clip(0.32 + 0.56 * d1 + 0.18 * d2, 0.22, 1.05)
+        shade = np.clip(0.34 + 0.54 * d1 + 0.18 * d2, 0.24, 1.05)
 
         px0 = cx_px + tv0[:, 0] * scale
         py0 = cy_px - tv0[:, 2] * scale
@@ -917,13 +970,46 @@ def render_3d_with_footprint(
         px2 = cx_px + tv2[:, 0] * scale
         py2 = cy_px - tv2[:, 2] * scale
 
-        lit = np.clip(mrgb * shade[:, None], 0.0, 255.0).astype(np.uint8)
+        lit = np.clip(sc * shade[:, None], 0.0, 255.0).astype(np.uint8)
         for i in order:
             c = (int(lit[i, 0]), int(lit[i, 1]), int(lit[i, 2]))
             draw.polygon(
                 ((float(px0[i]), float(py0[i])), (float(px1[i]), float(py1[i])), (float(px2[i]), float(py2[i]))),
                 fill=c,
             )
+
+    # 3. True occlusion order relative to the 1.6mm solid PCB plane!
+    #    - When viewing from TOP (pitch >= 0): draw below-board pins FIRST, then SOLID 1.6mm PCB, then above-board body!
+    #    - When viewing from BOTTOM (pitch < 0): draw above-board body FIRST, then SOLID 1.6mm PCB, then below-board pins!
+    if mv0 is not None and mv1 is not None and mv2 is not None:
+        tri_z_mid = (mv0[:, 2] + mv1[:, 2] + mv2[:, 2]) / 3.0
+        above_mask = tri_z_mid >= -0.05
+        below_mask = ~above_mask
+        if pitch_deg >= 0.0:
+            _draw_mesh_subset(below_mask)
+            _draw_pcb_board_and_features()
+            _draw_mesh_subset(above_mask)
+        else:
+            _draw_mesh_subset(above_mask)
+            _draw_pcb_board_and_features()
+            _draw_mesh_subset(below_mask)
+    else:
+        _draw_pcb_board_and_features()
+
+    # 4. Crisp labeled XYZ origin gizmo (+X Red, +Y Green, +Z Blue) + TOP/BOTTOM badge
+    axis_len = max(1.8, scene_radius * 0.28)
+    o_pt = proj(np.array([0.0, 0.0, 0.04], dtype=np.float32))
+    for vec, col, lbl in [
+        (np.array([axis_len, 0.0, 0.04], dtype=np.float32), (235, 80, 80), "+X"),
+        (np.array([0.0, axis_len, 0.04], dtype=np.float32), (80, 220, 100), "+Y"),
+        (np.array([0.0, 0.0, axis_len + 0.04], dtype=np.float32), (80, 165, 250), "+Z"),
+    ]:
+        ep = proj(vec)
+        draw.line((o_pt[0], o_pt[1], ep[0], ep[1]), fill=col, width=max(1, ss))
+        draw.text((ep[0] + 2 * ss, ep[1] - 5 * ss), lbl, fill=col)
+
+    view_badge = "TOP SIDE (+Z)  •  PCB 1.6 mm" if pitch_deg >= 0.0 else "BOTTOM SIDE (-Z)  •  PCB 1.6 mm"
+    draw.text((8 * ss, 6 * ss), view_badge, fill=(195, 200, 210))
 
     if ss > 1:
         img = img.resize((w, h), Image.Resampling.LANCZOS)
