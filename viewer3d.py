@@ -578,3 +578,353 @@ def preview_asset_from_parsed_footprint(parsed_fp, *, label: str = "") -> Previe
         tracks_2d=tracks_2d,
         arcs_2d=arcs_2d,
     )
+
+
+_RAW_MESH_CACHE: OrderedDict[str, PreparedMesh3D] = OrderedDict()
+
+
+def _rot_matrix_xyz(rot_x_deg: float, rot_y_deg: float, rot_z_deg: float) -> np.ndarray:
+    """Altium 3D body Euler rotation matrix (X -> Y -> Z, degrees)."""
+    rx = math.radians(rot_x_deg)
+    ry = math.radians(rot_y_deg)
+    rz = math.radians(rot_z_deg)
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    Rx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float32)
+    Ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float32)
+    Rz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    return (Rz @ Ry @ Rx).astype(np.float32)
+
+
+def tessellate_step_raw_mm(step_bytes: bytes, *, max_triangles: int = 8500) -> PreparedMesh3D:
+    """Tessellate STEP bytes keeping TRUE original STEP coordinates in mm (uncentered)."""
+    key = hashlib.sha256(step_bytes).hexdigest()
+    cached = _RAW_MESH_CACHE.get(key)
+    if cached is not None:
+        _RAW_MESH_CACHE.move_to_end(key)
+        return cached
+
+    tess = None
+    for deflection in (0.28, 0.55, 1.0):
+        req = geometer.ModelTessellationRequestA0(
+            schema="geometry.model_tessellation.request.a0",
+            linear_deflection_mm=deflection,
+            max_triangles=max_triangles,
+        )
+        try:
+            tess = geometer.model_tessellation(step_bytes, options=req, timeout=20.0)
+            break
+        except Exception:
+            continue
+    if tess is None:
+        req = geometer.ModelTessellationRequestA0(
+            schema="geometry.model_tessellation.request.a0",
+            linear_deflection_mm=1.2,
+            max_triangles=35000,
+        )
+        tess = geometer.model_tessellation(step_bytes, options=req, timeout=25.0)
+
+    v0_list: list[np.ndarray] = []
+    v1_list: list[np.ndarray] = []
+    v2_list: list[np.ndarray] = []
+    rgb_list: list[np.ndarray] = []
+    default_rgb = np.array([150.0, 155.0, 162.0], dtype=np.float32)
+
+    for mesh in tess.mesh_collection.meshes:
+        if not mesh.positions or not mesh.indices:
+            continue
+        pos = np.asarray(mesh.positions, dtype=np.float32).reshape(-1, 3)
+        idx = np.asarray(mesh.indices, dtype=np.int32).reshape(-1, 3)
+        tri_count = idx.shape[0]
+        if tri_count == 0:
+            continue
+
+        v0_list.append(pos[idx[:, 0]])
+        v1_list.append(pos[idx[:, 1]])
+        v2_list.append(pos[idx[:, 2]])
+
+        mats = mesh.materials or ()
+        if mats:
+            mat_colors = np.array(
+                [
+                    [
+                        max(0.0, min(1.0, float(m.color[0]))) * 255.0,
+                        max(0.0, min(1.0, float(m.color[1]))) * 255.0,
+                        max(0.0, min(1.0, float(m.color[2]))) * 255.0,
+                    ]
+                    if getattr(m, "color", None) is not None
+                    else default_rgb
+                    for m in mats
+                ],
+                dtype=np.float32,
+            )
+            if mesh.triangle_material_indices is not None and len(mesh.triangle_material_indices) == tri_count:
+                m_idx = np.asarray(mesh.triangle_material_indices, dtype=np.int32)
+                colors = mat_colors[m_idx]
+            else:
+                colors = np.broadcast_to(mat_colors[0], (tri_count, 3)).copy()
+        else:
+            colors = np.broadcast_to(default_rgb, (tri_count, 3)).copy()
+
+        luma = colors[:, 0] * 0.299 + colors[:, 1] * 0.587 + colors[:, 2] * 0.114
+        too_dark = luma < 28.0
+        if np.any(too_dark):
+            colors[too_dark] = np.clip(colors[too_dark] + 42.0, 0.0, 255.0)
+        rgb_list.append(colors)
+
+    if not v0_list:
+        raise ValueError("STEP file contains no drawable 3D triangles.")
+
+    v0 = np.concatenate(v0_list, axis=0)
+    v1 = np.concatenate(v1_list, axis=0)
+    v2 = np.concatenate(v2_list, axis=0)
+    base_rgb = np.concatenate(rgb_list, axis=0)
+
+    e1 = v1 - v0
+    e2 = v2 - v0
+    normals = np.cross(e1, e2)
+    lens = np.linalg.norm(normals, axis=1, keepdims=True)
+    valid = lens[:, 0] > 1e-8
+    v0, v1, v2 = v0[valid], v1[valid], v2[valid]
+    base_rgb = base_rgb[valid]
+    normals = normals[valid] / lens[valid]
+
+    all_v = np.concatenate([v0, v1, v2], axis=0)
+    vmin = all_v.min(axis=0)
+    vmax = all_v.max(axis=0)
+    size = vmax - vmin
+    radius = float(np.max(np.linalg.norm(all_v - (vmin + vmax) * 0.5, axis=1)))
+    if radius < 1e-4:
+        radius = 1.0
+
+    prepared = PreparedMesh3D(
+        v0=v0,
+        v1=v1,
+        v2=v2,
+        normals=normals,
+        base_rgb=base_rgb,
+        radius=radius,
+        size_mm=(float(size[0]), float(size[1]), float(size[2])),
+    )
+    _RAW_MESH_CACHE[key] = prepared
+    _RAW_MESH_CACHE.move_to_end(key)
+    while len(_RAW_MESH_CACHE) > 8:
+        _RAW_MESH_CACHE.popitem(last=False)
+    return prepared
+
+
+def compute_rotated_mesh_bounds_mm(
+    raw_mesh: PreparedMesh3D,
+    rot_x_deg: float,
+    rot_y_deg: float,
+    rot_z_deg: float,
+) -> tuple[float, float, float, float, float, float]:
+    """Return (xmin, xmax, ymin, ymax, zmin, zmax) in mm after Euler rotation."""
+    R = _rot_matrix_xyz(rot_x_deg, rot_y_deg, rot_z_deg)
+    all_v = np.concatenate([raw_mesh.v0, raw_mesh.v1, raw_mesh.v2], axis=0) @ R.T
+    vmin = all_v.min(axis=0)
+    vmax = all_v.max(axis=0)
+    return (
+        float(vmin[0]),
+        float(vmax[0]),
+        float(vmin[1]),
+        float(vmax[1]),
+        float(vmin[2]),
+        float(vmax[2]),
+    )
+
+
+def render_3d_with_footprint(
+    raw_mesh: PreparedMesh3D | None,
+    pads_2d: list[dict[str, Any]],
+    tracks_2d: list[dict[str, Any]],
+    arcs_2d: list[dict[str, Any]],
+    width: int,
+    height: int,
+    *,
+    rot_x_deg: float = 0.0,
+    rot_y_deg: float = 0.0,
+    rot_z_deg: float = 0.0,
+    offset_x_mm: float = 0.0,
+    offset_y_mm: float = 0.0,
+    standoff_z_mm: float = 0.0,
+    yaw_deg: float = -38.0,
+    pitch_deg: float = 32.0,
+    zoom: float = 1.0,
+    supersample: int = 1,
+) -> Image.Image:
+    """Render 3D PCB footprint plane (Z=0) together with transformed 3D STEP model."""
+    w = max(80, int(width))
+    h = max(80, int(height))
+    ss = max(1, min(2, int(supersample)))
+    rw, rh = w * ss, h * ss
+
+    img = Image.new("RGB", (rw, rh), (34, 36, 40))
+    draw = ImageDraw.Draw(img)
+
+    mils_to_mm = 0.0254
+
+    # 1. Transform STEP mesh into PCB world coordinates (mm)
+    mv0 = mv1 = mv2 = mnorm = mrgb = None
+    pts_for_bounds: list[np.ndarray] = []
+    if raw_mesh is not None:
+        R_model = _rot_matrix_xyz(rot_x_deg, rot_y_deg, rot_z_deg)
+        shift = np.array([offset_x_mm, offset_y_mm, standoff_z_mm], dtype=np.float32)
+        mv0 = raw_mesh.v0 @ R_model.T + shift
+        mv1 = raw_mesh.v1 @ R_model.T + shift
+        mv2 = raw_mesh.v2 @ R_model.T + shift
+        mnorm = raw_mesh.normals @ R_model.T
+        mrgb = raw_mesh.base_rgb
+        pts_for_bounds.extend([mv0, mv1, mv2])
+
+    # Collect footprint bounds in mm
+    fp_xs: list[float] = []
+    fp_ys: list[float] = []
+    for p in pads_2d:
+        px, py = p["x"] * mils_to_mm, p["y"] * mils_to_mm
+        pr = max(p["w"], p["h"]) * 0.5 * mils_to_mm
+        fp_xs.extend([px - pr, px + pr])
+        fp_ys.extend([py - pr, py + pr])
+    for tr in tracks_2d:
+        fp_xs.extend([tr["x1"] * mils_to_mm, tr["x2"] * mils_to_mm])
+        fp_ys.extend([tr["y1"] * mils_to_mm, tr["y2"] * mils_to_mm])
+    if fp_xs and fp_ys:
+        fp_pts = np.array(
+            [
+                [min(fp_xs), min(fp_ys), 0.0],
+                [max(fp_xs), max(fp_ys), 0.0],
+            ],
+            dtype=np.float32,
+        )
+        pts_for_bounds.append(fp_pts)
+
+    if not pts_for_bounds:
+        draw.text((rw // 2 - 60, rh // 2 - 6), "Load .IntLib & .STEP", fill=(150, 150, 155))
+        return img.resize((w, h), Image.Resampling.LANCZOS) if ss > 1 else img
+
+    all_scene = np.concatenate(pts_for_bounds, axis=0)
+    smin = all_scene.min(axis=0)
+    smax = all_scene.max(axis=0)
+    scene_center = (smin + smax) * 0.5
+    scene_radius = float(np.max(np.linalg.norm(all_scene - scene_center, axis=1)))
+    if scene_radius < 1.0:
+        scene_radius = 5.0
+
+    # Camera rotation matrix (same Altium convention as render_3d_preview)
+    yaw = math.radians(yaw_deg)
+    pitch = math.radians(pitch_deg)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    Rz_cam = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    Rx_cam = np.array([[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]], dtype=np.float32)
+    R_cam = (Rx_cam @ Rz_cam).astype(np.float32)
+
+    scale = (min(rw, rh) * 0.42 * float(zoom)) / scene_radius
+    cx_px, cy_px = rw * 0.5, rh * 0.5
+
+    def proj(pt3: np.ndarray) -> tuple[float, float, float]:
+        q = (pt3 - scene_center) @ R_cam.T
+        return (float(cx_px + q[0] * scale), float(cy_px - q[2] * scale), float(q[1]))
+
+    # 2. Draw translucent-looking dark green PCB substrate board at Z = 0
+    pad_margin = max(2.0, scene_radius * 0.18)
+    bx0 = min(fp_xs) - pad_margin if fp_xs else -5.0
+    bx1 = max(fp_xs) + pad_margin if fp_xs else 5.0
+    by0 = min(fp_ys) - pad_margin if fp_ys else -5.0
+    by1 = max(fp_ys) + pad_margin if fp_ys else 5.0
+    board_corners = [
+        np.array([bx0, by0, 0.0], dtype=np.float32),
+        np.array([bx1, by0, 0.0], dtype=np.float32),
+        np.array([bx1, by1, 0.0], dtype=np.float32),
+        np.array([bx0, by1, 0.0], dtype=np.float32),
+    ]
+    b_proj = [proj(c) for c in board_corners]
+    draw.polygon([(p[0], p[1]) for p in b_proj], fill=(24, 62, 38), outline=(45, 110, 68))
+
+    # 3. Draw 3D PCB pads on Z = 0 plane
+    for p in pads_2d:
+        px = p["x"] * mils_to_mm
+        py = p["y"] * mils_to_mm
+        hw = p["w"] * 0.5 * mils_to_mm
+        hh = p["h"] * 0.5 * mils_to_mm
+        is_th = p["hole"] > 0.1
+        col = (205, 172, 78) if is_th else (205, 70, 60)
+        if p["shape"] == 1:
+            n_seg = 12
+            ring = [
+                proj(np.array([px + hw * math.cos(2 * math.pi * k / n_seg), py + hh * math.sin(2 * math.pi * k / n_seg), 0.01], dtype=np.float32))
+                for k in range(n_seg)
+            ]
+            draw.polygon([(q[0], q[1]) for q in ring], fill=col)
+        else:
+            rad = math.radians(p["rot"])
+            cr, sr = math.cos(rad), math.sin(rad)
+            rect_pts = []
+            for dx, dy in [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]:
+                wx = px + dx * cr - dy * sr
+                wy = py + dx * sr + dy * cr
+                rect_pts.append(proj(np.array([wx, wy, 0.01], dtype=np.float32)))
+            draw.polygon([(q[0], q[1]) for q in rect_pts], fill=col)
+        if is_th:
+            hr = p["hole"] * 0.5 * mils_to_mm
+            ring_h = [
+                proj(np.array([px + hr * math.cos(2 * math.pi * k / 10), py + hr * math.sin(2 * math.pi * k / 10), 0.02], dtype=np.float32))
+                for k in range(10)
+            ]
+            draw.polygon([(q[0], q[1]) for q in ring_h], fill=(22, 24, 28))
+
+    # 4. Draw silkscreen tracks on Z = 0.02
+    for tr in tracks_2d:
+        p1 = proj(np.array([tr["x1"] * mils_to_mm, tr["y1"] * mils_to_mm, 0.02], dtype=np.float32))
+        p2 = proj(np.array([tr["x2"] * mils_to_mm, tr["y2"] * mils_to_mm, 0.02], dtype=np.float32))
+        draw.line((p1[0], p1[1], p2[0], p2[1]), fill=(230, 205, 70), width=max(1, ss))
+
+    # 5. Subtle XYZ origin gizmo at (0, 0, 0)
+    axis_len = max(1.5, scene_radius * 0.25)
+    o_pt = proj(np.array([0.0, 0.0, 0.03], dtype=np.float32))
+    for vec, col in [
+        (np.array([axis_len, 0.0, 0.03], dtype=np.float32), (225, 75, 75)),
+        (np.array([0.0, axis_len, 0.03], dtype=np.float32), (75, 210, 95)),
+        (np.array([0.0, 0.0, axis_len], dtype=np.float32), (70, 155, 240)),
+    ]:
+        ep = proj(vec)
+        draw.line((o_pt[0], o_pt[1], ep[0], ep[1]), fill=col, width=max(1, ss))
+
+    # 6. Draw transformed 3D STEP mesh with painter's algorithm
+    if mv0 is not None and mv1 is not None and mv2 is not None and mnorm is not None and mrgb is not None:
+        tv0 = (mv0 - scene_center) @ R_cam.T
+        tv1 = (mv1 - scene_center) @ R_cam.T
+        tv2 = (mv2 - scene_center) @ R_cam.T
+        tn = mnorm @ R_cam.T
+
+        depths = (tv0[:, 1] + tv1[:, 1] + tv2[:, 1]) / 3.0
+        order = np.argsort(depths)[::-1]
+
+        l1 = np.array([0.42, -0.58, 0.70], dtype=np.float32)
+        l1 /= np.linalg.norm(l1)
+        l2 = np.array([-0.55, -0.35, 0.45], dtype=np.float32)
+        l2 /= np.linalg.norm(l2)
+
+        d1 = np.abs(tn @ l1)
+        d2 = np.abs(tn @ l2)
+        shade = np.clip(0.32 + 0.56 * d1 + 0.18 * d2, 0.22, 1.05)
+
+        px0 = cx_px + tv0[:, 0] * scale
+        py0 = cy_px - tv0[:, 2] * scale
+        px1 = cx_px + tv1[:, 0] * scale
+        py1 = cy_px - tv1[:, 2] * scale
+        px2 = cx_px + tv2[:, 0] * scale
+        py2 = cy_px - tv2[:, 2] * scale
+
+        lit = np.clip(mrgb * shade[:, None], 0.0, 255.0).astype(np.uint8)
+        for i in order:
+            c = (int(lit[i, 0]), int(lit[i, 1]), int(lit[i, 2]))
+            draw.polygon(
+                ((float(px0[i]), float(py0[i])), (float(px1[i]), float(py1[i])), (float(px2[i]), float(py2[i]))),
+                fill=c,
+            )
+
+    if ss > 1:
+        img = img.resize((w, h), Image.Resampling.LANCZOS)
+    return img

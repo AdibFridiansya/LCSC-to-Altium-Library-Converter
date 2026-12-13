@@ -68,13 +68,22 @@ from lcsc_api import (
     search_lcsc_keyword,
     search_user_contributed,
 )
+from step_attacher import (
+    AttachStepResult,
+    IntLibFootprintSummary,
+    attach_step_to_intlib,
+    inspect_intlib_for_3d,
+)
 from symbol_preview import render_symbol_preview
 from viewer3d import (
     PreviewAsset,
+    compute_rotated_mesh_bounds_mm,
     load_preview_from_intlib,
     preview_asset_from_parsed_footprint,
     render_2d_footprint_preview,
     render_3d_preview,
+    render_3d_with_footprint,
+    tessellate_step_raw_mm,
     tessellate_step_to_mesh,
 )
 
@@ -567,6 +576,22 @@ class LcscToIntLibApp(ctk.CTk):
         self._integrate_items: list[IntLibFileInfo] = []
         self._integrate_log_count = 0
 
+        # Attach 3D tab state
+        self._a3d_intlib_path: Path | None = None
+        self._a3d_step_path: Path | None = None
+        self._a3d_output_path: Path | None = None
+        self._a3d_footprints: list[IntLibFootprintSummary] = []
+        self._a3d_selected_fp: IntLibFootprintSummary | None = None
+        self._a3d_raw_mesh = None
+        self._a3d_photo: ImageTk.PhotoImage | None = None
+        self._a3d_yaw = -38.0
+        self._a3d_pitch = 32.0
+        self._a3d_zoom = 1.0
+        self._a3d_drag_last: tuple[int, int] | None = None
+        self._a3d_drag_after: str | None = None
+        self._a3d_hq_after: str | None = None
+        self._a3d_resize_after: str | None = None
+
         self._init_ttk_styles()
         self._build_ui()
         self._switch_tab("search")
@@ -1053,7 +1078,7 @@ class LcscToIntLibApp(ctk.CTk):
 
         self._tab_btns: dict[str, ctk.CTkButton] = {}
         for col_i, (tab_key, tab_label, tab_w) in enumerate(
-            [("search", "Search", 62), ("integrate", "Integrate", 72)]
+            [("search", "Search", 62), ("integrate", "Integrate", 72), ("attach3d", "Attach 3D", 76)]
         ):
             btn = ctk.CTkButton(
                 tabs_box,
@@ -1100,9 +1125,11 @@ class LcscToIntLibApp(ctk.CTk):
 
         self.search_page = ctk.CTkFrame(self.page_container, fg_color=BG_WINDOW, corner_radius=0)
         self.integrate_page = ctk.CTkFrame(self.page_container, fg_color=BG_WINDOW, corner_radius=0)
+        self.attach3d_page = ctk.CTkFrame(self.page_container, fg_color=BG_WINDOW, corner_radius=0)
 
         self._build_search_page(self.search_page)
         self._build_integrate_page(self.integrate_page)
+        self._build_attach3d_page(self.attach3d_page)
 
         # 3. Bottom Altium Status Strip
         status_bar = ctk.CTkFrame(self, fg_color=BG_STATUSBAR, corner_radius=0, height=24)
@@ -1141,10 +1168,14 @@ class LcscToIntLibApp(ctk.CTk):
 
         self.search_page.grid_forget()
         self.integrate_page.grid_forget()
+        self.attach3d_page.grid_forget()
         if tab_key == "search":
             self.search_page.grid(row=0, column=0, sticky="nsew")
-        else:
+        elif tab_key == "integrate":
             self.integrate_page.grid(row=0, column=0, sticky="nsew")
+        else:
+            self.attach3d_page.grid(row=0, column=0, sticky="nsew")
+            self.after_idle(lambda: self._a3d_render(hq=True))
 
     # ==================================================================
     # TAB 1: SEARCH & SINGLE .IntLib DOWNLOAD + 3D/2D SPLIT PREVIEW
@@ -2988,6 +3019,552 @@ class LcscToIntLibApp(ctk.CTk):
         self.int_progress_pct.configure(text="ERR", text_color=STATUS_ERR)
         self.int_progress_lbl.configure(text=f"✕ Failed: {msg}", text_color=STATUS_ERR)
         self._set_status(f"Integration failed: {msg}", STATUS_ERR)
+
+    # ==================================================================
+    # TAB 3: ATTACH 3D (.STEP / .STP -> EXISTING .IntLib WITH LIVE ALIGNMENT)
+    # ==================================================================
+    def _build_attach3d_page(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=0)
+        parent.grid_columnconfigure(1, weight=1)
+        parent.grid_rowconfigure(0, weight=1)
+
+        left_col = ctk.CTkFrame(parent, fg_color="transparent", width=448)
+        left_col.grid(row=0, column=0, padx=(8, 4), pady=8, sticky="ns")
+        left_col.grid_propagate(False)
+        left_col.grid_columnconfigure(0, weight=1)
+        left_col.grid_rowconfigure(1, weight=1)
+
+        # 1. Source Files Card
+        files_outer, files_body = self._make_section(left_col, "Source Files")
+        files_outer.grid(row=0, column=0, pady=(0, 6), sticky="ew")
+        files_body.grid_columnconfigure(1, weight=1)
+
+        # .IntLib row
+        ctk.CTkLabel(
+            files_body, text=".IntLib", width=56, anchor="w",
+            font=ctk.CTkFont(family=FONT_UI, size=11), text_color=TEXT_SECONDARY,
+        ).grid(row=0, column=0, padx=(8, 4), pady=(8, 4), sticky="w")
+        self.a3d_intlib_var = ctk.StringVar(value="")
+        ctk.CTkEntry(
+            files_body, textvariable=self.a3d_intlib_var, height=26, corner_radius=2,
+            border_width=1, state="readonly", fg_color=BG_INPUT, border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_MONO, size=10),
+        ).grid(row=0, column=1, padx=(0, 4), pady=(8, 4), sticky="ew")
+        ctk.CTkButton(
+            files_body, text="Browse", width=58, height=26, corner_radius=2,
+            border_width=1, border_color=BORDER_INPUT, fg_color=BG_BTN, hover_color=ALTIUM_BLUE,
+            text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
+            command=self._a3d_pick_intlib,
+        ).grid(row=0, column=2, padx=(0, 8), pady=(8, 4))
+
+        # Footprint selector row
+        ctk.CTkLabel(
+            files_body, text="Footprint", width=56, anchor="w",
+            font=ctk.CTkFont(family=FONT_UI, size=11), text_color=TEXT_SECONDARY,
+        ).grid(row=1, column=0, padx=(8, 4), pady=(0, 4), sticky="w")
+        self.a3d_fp_var = ctk.StringVar(value="(Select .IntLib first)")
+        self.a3d_fp_menu = ctk.CTkOptionMenu(
+            files_body, variable=self.a3d_fp_var, values=["(Select .IntLib first)"],
+            height=24, corner_radius=2, fg_color=BG_INPUT, button_color=BG_BTN,
+            button_hover_color=BG_BTN_HOVER, dropdown_fg_color=BG_PANEL,
+            dropdown_hover_color=ALTIUM_BLUE, text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_UI, size=10), command=self._a3d_on_fp_selected,
+        )
+        self.a3d_fp_menu.grid(row=1, column=1, columnspan=2, padx=(0, 8), pady=(0, 4), sticky="ew")
+
+        # .STEP row
+        ctk.CTkLabel(
+            files_body, text=".STEP", width=56, anchor="w",
+            font=ctk.CTkFont(family=FONT_UI, size=11), text_color=TEXT_SECONDARY,
+        ).grid(row=2, column=0, padx=(8, 4), pady=(0, 4), sticky="w")
+        self.a3d_step_var = ctk.StringVar(value="")
+        ctk.CTkEntry(
+            files_body, textvariable=self.a3d_step_var, height=26, corner_radius=2,
+            border_width=1, state="readonly", fg_color=BG_INPUT, border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_MONO, size=10),
+        ).grid(row=2, column=1, padx=(0, 4), pady=(0, 4), sticky="ew")
+        ctk.CTkButton(
+            files_body, text="Browse", width=58, height=26, corner_radius=2,
+            border_width=1, border_color=BORDER_INPUT, fg_color=BG_BTN, hover_color=ALTIUM_BLUE,
+            text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
+            command=self._a3d_pick_step,
+        ).grid(row=2, column=2, padx=(0, 8), pady=(0, 4))
+
+        # Output .IntLib row
+        ctk.CTkLabel(
+            files_body, text="Output", width=56, anchor="w",
+            font=ctk.CTkFont(family=FONT_UI, size=11), text_color=TEXT_SECONDARY,
+        ).grid(row=3, column=0, padx=(8, 4), pady=(0, 8), sticky="w")
+        self.a3d_out_var = ctk.StringVar(value="")
+        ctk.CTkEntry(
+            files_body, textvariable=self.a3d_out_var, height=26, corner_radius=2,
+            border_width=1, state="readonly", fg_color=BG_INPUT, border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_MONO, size=10),
+        ).grid(row=3, column=1, padx=(0, 4), pady=(0, 8), sticky="ew")
+        ctk.CTkButton(
+            files_body, text="Save As", width=58, height=26, corner_radius=2,
+            border_width=1, border_color=BORDER_INPUT, fg_color=BG_BTN, hover_color=BG_BTN_HOVER,
+            text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_UI, size=10),
+            command=self._a3d_pick_output,
+        ).grid(row=3, column=2, padx=(0, 8), pady=(0, 8))
+
+        # 2. 3D Alignment Controls Card
+        align_outer, align_body = self._make_section(left_col, "3D Alignment (Rotation & Offset)")
+        align_outer.grid(row=1, column=0, sticky="nsew")
+        align_outer.grid_rowconfigure(1, weight=1)
+        align_body.grid_columnconfigure(0, weight=1)
+
+        ctrl = ctk.CTkFrame(align_body, fg_color="transparent")
+        ctrl.grid(row=0, column=0, padx=8, pady=8, sticky="ew")
+        ctrl.grid_columnconfigure(2, weight=1)
+
+        self._a3d_vars: dict[str, ctk.StringVar] = {
+            "rx": ctk.StringVar(value="0"),
+            "ry": ctk.StringVar(value="0"),
+            "rz": ctk.StringVar(value="0"),
+            "ox": ctk.StringVar(value="0.00"),
+            "oy": ctk.StringVar(value="0.00"),
+            "oz": ctk.StringVar(value="0.00"),
+        }
+
+        def _make_rot_row(row_idx: int, label: str, key: str) -> None:
+            ctk.CTkLabel(
+                ctrl, text=label, width=78, anchor="w",
+                font=ctk.CTkFont(family=FONT_UI, size=11), text_color=TEXT_SECONDARY,
+            ).grid(row=row_idx, column=0, pady=3, sticky="w")
+            ctk.CTkButton(
+                ctrl, text="-90°", width=44, height=24, corner_radius=2, border_width=1,
+                border_color=BORDER_INPUT, fg_color=BG_BTN, hover_color=ALTIUM_BLUE,
+                text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_UI, size=10),
+                command=lambda k=key: self._a3d_nudge(k, -90.0, is_rot=True),
+            ).grid(row=row_idx, column=1, padx=(0, 4), pady=3)
+            ent = ctk.CTkEntry(
+                ctrl, textvariable=self._a3d_vars[key], height=24, corner_radius=2,
+                border_width=1, fg_color=BG_INPUT, border_color=BORDER_INPUT,
+                text_color=TEXT_PRIMARY, justify="center",
+                font=ctk.CTkFont(family=FONT_MONO, size=11),
+            )
+            ent.grid(row=row_idx, column=2, padx=2, pady=3, sticky="ew")
+            ent.bind("<Return>", lambda _e: self._a3d_render(hq=True))
+            ent.bind("<FocusOut>", lambda _e: self._a3d_render(hq=True))
+            ctk.CTkButton(
+                ctrl, text="+90°", width=44, height=24, corner_radius=2, border_width=1,
+                border_color=BORDER_INPUT, fg_color=BG_BTN, hover_color=ALTIUM_BLUE,
+                text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_UI, size=10),
+                command=lambda k=key: self._a3d_nudge(k, 90.0, is_rot=True),
+            ).grid(row=row_idx, column=3, padx=(4, 0), pady=3)
+
+        def _make_off_row(row_idx: int, label: str, key: str) -> None:
+            ctk.CTkLabel(
+                ctrl, text=label, width=78, anchor="w",
+                font=ctk.CTkFont(family=FONT_UI, size=11), text_color=TEXT_SECONDARY,
+            ).grid(row=row_idx, column=0, pady=3, sticky="w")
+            left_b = ctk.CTkFrame(ctrl, fg_color="transparent")
+            left_b.grid(row=row_idx, column=1, padx=(0, 4), pady=3)
+            for b_i, step in enumerate((-0.5, -0.1)):
+                ctk.CTkButton(
+                    left_b, text=f"{step:g}", width=34, height=24, corner_radius=2, border_width=1,
+                    border_color=BORDER_INPUT, fg_color=BG_BTN, hover_color=ALTIUM_BLUE,
+                    text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_MONO, size=10),
+                    command=lambda k=key, s=step: self._a3d_nudge(k, s, is_rot=False),
+                ).grid(row=0, column=b_i, padx=1)
+            ent = ctk.CTkEntry(
+                ctrl, textvariable=self._a3d_vars[key], height=24, corner_radius=2,
+                border_width=1, fg_color=BG_INPUT, border_color=BORDER_INPUT,
+                text_color=TEXT_PRIMARY, justify="center",
+                font=ctk.CTkFont(family=FONT_MONO, size=11),
+            )
+            ent.grid(row=row_idx, column=2, padx=2, pady=3, sticky="ew")
+            ent.bind("<Return>", lambda _e: self._a3d_render(hq=True))
+            ent.bind("<FocusOut>", lambda _e: self._a3d_render(hq=True))
+            right_b = ctk.CTkFrame(ctrl, fg_color="transparent")
+            right_b.grid(row=row_idx, column=3, padx=(4, 0), pady=3)
+            for b_i, step in enumerate((0.1, 0.5)):
+                ctk.CTkButton(
+                    right_b, text=f"+{step:g}", width=34, height=24, corner_radius=2, border_width=1,
+                    border_color=BORDER_INPUT, fg_color=BG_BTN, hover_color=ALTIUM_BLUE,
+                    text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_MONO, size=10),
+                    command=lambda k=key, s=step: self._a3d_nudge(k, s, is_rot=False),
+                ).grid(row=0, column=b_i, padx=1)
+
+        _make_rot_row(0, "Rot X (deg)", "rx")
+        _make_rot_row(1, "Rot Y (deg)", "ry")
+        _make_rot_row(2, "Rot Z (deg)", "rz")
+        _make_off_row(3, "Offset X (mm)", "ox")
+        _make_off_row(4, "Offset Y (mm)", "oy")
+        _make_off_row(5, "Standoff Z", "oz")
+
+        # Quick alignment helper buttons
+        quick_row = ctk.CTkFrame(align_body, fg_color="transparent")
+        quick_row.grid(row=1, column=0, padx=8, pady=(2, 6), sticky="ew")
+        quick_row.grid_columnconfigure((0, 1, 2), weight=1)
+        ctk.CTkButton(
+            quick_row, text="Auto Center XY", height=25, corner_radius=2, border_width=1,
+            border_color=BORDER_INPUT, fg_color=BG_BTN, hover_color=ALTIUM_BLUE,
+            text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
+            command=self._a3d_auto_center_xy,
+        ).grid(row=0, column=0, padx=(0, 3), sticky="ew")
+        ctk.CTkButton(
+            quick_row, text="Snap Z = 0", height=25, corner_radius=2, border_width=1,
+            border_color=BORDER_INPUT, fg_color=BG_BTN, hover_color=ALTIUM_BLUE,
+            text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
+            command=self._a3d_snap_z_board,
+        ).grid(row=0, column=1, padx=3, sticky="ew")
+        ctk.CTkButton(
+            quick_row, text="Reset", height=25, corner_radius=2, border_width=1,
+            border_color=BORDER_INPUT, fg_color=BG_BTN, hover_color=BG_BTN_HOVER,
+            text_color=TEXT_SECONDARY, font=ctk.CTkFont(family=FONT_UI, size=10),
+            command=self._a3d_reset_transform,
+        ).grid(row=0, column=2, padx=(3, 0), sticky="ew")
+
+        self.a3d_replace_var = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            align_body, text="Replace existing 3D model on footprint",
+            variable=self.a3d_replace_var, checkbox_width=15, checkbox_height=15,
+            corner_radius=2, border_width=1, fg_color=ALTIUM_BLUE, hover_color=ALTIUM_BLUE_HOVER,
+            border_color=BORDER_INPUT, font=ctk.CTkFont(family=FONT_UI, size=10),
+            text_color=TEXT_SECONDARY,
+        ).grid(row=2, column=0, padx=8, pady=(2, 8), sticky="w")
+
+        self.btn_a3d_save = ctk.CTkButton(
+            align_body,
+            text="Attach 3D & Save .IntLib",
+            height=34,
+            corner_radius=2,
+            fg_color=ALTIUM_BLUE,
+            hover_color=ALTIUM_BLUE_HOVER,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family=FONT_UI, size=12, weight="bold"),
+            state="disabled",
+            command=self._a3d_start_attach,
+        )
+        self.btn_a3d_save.grid(row=3, column=0, padx=8, pady=(0, 6), sticky="ew")
+
+        self.lbl_a3d_status = ctk.CTkLabel(
+            align_body,
+            text="Select an .IntLib and a .STEP file to align and embed.",
+            font=ctk.CTkFont(family=FONT_UI, size=10),
+            text_color=TEXT_MUTED,
+            anchor="w",
+            wraplength=420,
+            justify="left",
+        )
+        self.lbl_a3d_status.grid(row=4, column=0, padx=8, pady=(0, 8), sticky="ew")
+
+        # 3. Right Column: Live 3D STEP + PCB Footprint Alignment Viewport
+        vp_outer, vp_body = self._make_section(parent, "Live 3D + Footprint Alignment Preview")
+        vp_outer.grid(row=0, column=1, padx=(4, 8), pady=8, sticky="nsew")
+        vp_outer.grid_rowconfigure(1, weight=1)
+        vp_body.grid_columnconfigure(0, weight=1)
+        vp_body.grid_rowconfigure(1, weight=1)
+
+        cam_bar = ctk.CTkFrame(vp_body, fg_color="transparent")
+        cam_bar.grid(row=0, column=0, padx=8, pady=(6, 4), sticky="ew")
+        cam_bar.grid_columnconfigure(4, weight=1)
+
+        for c_i, (cam_lbl, yaw_v, pitch_v) in enumerate(
+            [("Iso", -38.0, 32.0), ("Top", 0.0, 89.0), ("Front", 0.0, 4.0), ("Side", -90.0, 4.0)]
+        ):
+            ctk.CTkButton(
+                cam_bar, text=cam_lbl, width=48, height=22, corner_radius=2, border_width=1,
+                border_color=BORDER_INPUT, fg_color=BG_BTN, hover_color=ALTIUM_BLUE,
+                text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
+                command=lambda y=yaw_v, p=pitch_v: self._a3d_set_camera(y, p),
+            ).grid(row=0, column=c_i, padx=(0, 4))
+
+        self.lbl_a3d_dims = ctk.CTkLabel(
+            cam_bar, text="Drag: Rotate  •  Scroll: Zoom", anchor="e",
+            font=ctk.CTkFont(family=FONT_MONO, size=10), text_color=TEXT_SECONDARY,
+        )
+        self.lbl_a3d_dims.grid(row=0, column=4, sticky="e")
+
+        self.a3d_canvas = tk.Canvas(
+            vp_body, bg="#222428", bd=0, highlightthickness=1,
+            highlightbackground=BORDER_INPUT, cursor="fleur",
+        )
+        self.a3d_canvas.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="nsew")
+        self.a3d_canvas.bind("<ButtonPress-1>", self._a3d_on_press)
+        self.a3d_canvas.bind("<B1-Motion>", self._a3d_on_drag)
+        self.a3d_canvas.bind("<ButtonRelease-1>", self._a3d_on_release)
+        self.a3d_canvas.bind("<Double-Button-1>", lambda _e: self._a3d_set_camera(-38.0, 32.0))
+        self.a3d_canvas.bind("<MouseWheel>", self._a3d_on_wheel)
+        self.a3d_canvas.bind("<Configure>", self._a3d_on_configure)
+
+    def _a3d_get_transform(self) -> tuple[float, float, float, float, float, float]:
+        def _f(k: str) -> float:
+            try:
+                return float(self._a3d_vars[k].get().strip())
+            except Exception:
+                return 0.0
+        return (_f("rx"), _f("ry"), _f("rz"), _f("ox"), _f("oy"), _f("oz"))
+
+    def _a3d_nudge(self, key: str, delta: float, *, is_rot: bool) -> None:
+        try:
+            cur = float(self._a3d_vars[key].get().strip())
+        except Exception:
+            cur = 0.0
+        nxt = ((cur + delta) % 360.0) if is_rot else (cur + delta)
+        self._a3d_vars[key].set(f"{nxt:g}" if is_rot else f"{nxt:.2f}")
+        self._a3d_render(hq=True)
+
+    def _a3d_auto_center_xy(self) -> None:
+        if self._a3d_raw_mesh is None:
+            return
+        rx, ry, rz, _, _, _ = self._a3d_get_transform()
+        xmin, xmax, ymin, ymax, _, _ = compute_rotated_mesh_bounds_mm(self._a3d_raw_mesh, rx, ry, rz)
+        mesh_cx = (xmin + xmax) * 0.5
+        mesh_cy = (ymin + ymax) * 0.5
+        pad_cx, pad_cy = (
+            self._a3d_selected_fp.pad_center_mm if self._a3d_selected_fp else (0.0, 0.0)
+        )
+        self._a3d_vars["ox"].set(f"{pad_cx - mesh_cx:.2f}")
+        self._a3d_vars["oy"].set(f"{pad_cy - mesh_cy:.2f}")
+        self._a3d_render(hq=True)
+
+    def _a3d_snap_z_board(self) -> None:
+        if self._a3d_raw_mesh is None:
+            return
+        rx, ry, rz, _, _, _ = self._a3d_get_transform()
+        _, _, _, _, zmin, _ = compute_rotated_mesh_bounds_mm(self._a3d_raw_mesh, rx, ry, rz)
+        self._a3d_vars["oz"].set(f"{-zmin:.2f}")
+        self._a3d_render(hq=True)
+
+    def _a3d_reset_transform(self) -> None:
+        for k, v in (("rx", "0"), ("ry", "0"), ("rz", "0"), ("ox", "0.00"), ("oy", "0.00"), ("oz", "0.00")):
+            self._a3d_vars[k].set(v)
+        self._a3d_render(hq=True)
+
+    def _a3d_set_camera(self, yaw: float, pitch: float) -> None:
+        self._a3d_yaw = yaw
+        self._a3d_pitch = pitch
+        self._a3d_zoom = 1.0
+        self._a3d_render(hq=True)
+
+    def _a3d_sync_save_btn(self) -> None:
+        ready = bool(self._a3d_intlib_path and self._a3d_step_path and self._a3d_selected_fp)
+        self.btn_a3d_save.configure(
+            state="normal" if ready else "disabled",
+            fg_color=ALTIUM_BLUE if ready else BG_BTN_DISABLED,
+            text_color="#FFFFFF" if ready else TEXT_MUTED,
+        )
+
+    def _a3d_pick_intlib(self) -> None:
+        chosen = filedialog.askopenfilename(
+            initialdir=str(self.output_dir),
+            title="Select Target .IntLib File",
+            filetypes=[("Altium Integrated Library", "*.IntLib;*.intlib"), ("All Files", "*.*")],
+        )
+        if not chosen:
+            return
+        self._a3d_load_intlib(Path(chosen))
+
+    def _a3d_load_intlib(self, path: Path) -> None:
+        self._a3d_intlib_path = path
+        self._a3d_output_path = path
+        self.a3d_intlib_var.set(str(path))
+        self.a3d_out_var.set(str(path))
+        self.lbl_a3d_status.configure(text=f"Inspecting {path.name}...", text_color=ALTIUM_BLUE_HOVER)
+
+        def worker() -> None:
+            try:
+                fps = inspect_intlib_for_3d(path)
+                self._safe_after(0, lambda f=fps: self._a3d_on_intlib_loaded(f))
+            except Exception as exc:
+                err = str(exc)
+                self._safe_after(0, lambda m=err: self.lbl_a3d_status.configure(text=f"Error: {m}", text_color=STATUS_ERR))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _a3d_on_intlib_loaded(self, fps: list[IntLibFootprintSummary]) -> None:
+        self._a3d_footprints = fps
+        self._a3d_selected_fp = fps[0]
+        labels = [
+            f"{fp.footprint_name}  ({fp.pad_count} Pads, {fp.existing_3d_count} 3D)"
+            for fp in fps
+        ]
+        self.a3d_fp_menu.configure(values=labels)
+        self.a3d_fp_var.set(labels[0])
+        self.lbl_a3d_status.configure(
+            text=f"Loaded {len(fps)} footprint(s) from {self._a3d_intlib_path.name}.",
+            text_color=STATUS_OK,
+        )
+        self._a3d_sync_save_btn()
+        self._a3d_render(hq=True)
+
+    def _a3d_on_fp_selected(self, label: str) -> None:
+        for fp in self._a3d_footprints:
+            if label.startswith(fp.footprint_name):
+                self._a3d_selected_fp = fp
+                break
+        self._a3d_render(hq=True)
+
+    def _a3d_pick_step(self) -> None:
+        chosen = filedialog.askopenfilename(
+            initialdir=str(self.output_dir),
+            title="Select 3D STEP Model (.STEP / .STP)",
+            filetypes=[("3D STEP Model", "*.step;*.stp;*.STEP;*.STP"), ("All Files", "*.*")],
+        )
+        if not chosen:
+            return
+        self._a3d_load_step(Path(chosen))
+
+    def _a3d_load_step(self, path: Path) -> None:
+        self._a3d_step_path = path
+        self.a3d_step_var.set(str(path))
+        self.lbl_a3d_status.configure(text=f"Tessellating {path.name}...", text_color=ALTIUM_BLUE_HOVER)
+
+        def worker() -> None:
+            try:
+                raw_bytes = path.read_bytes()
+                mesh = tessellate_step_raw_mm(raw_bytes)
+                self._safe_after(0, lambda m=mesh: self._a3d_on_step_loaded(m))
+            except Exception as exc:
+                err = str(exc)
+                self._safe_after(0, lambda m=err: self.lbl_a3d_status.configure(text=f"STEP error: {m}", text_color=STATUS_ERR))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _a3d_on_step_loaded(self, mesh) -> None:
+        self._a3d_raw_mesh = mesh
+        w, d, h = mesh.size_mm
+        self.lbl_a3d_dims.configure(text=f"{w:.2f} × {d:.2f} × {h:.2f} mm")
+        self.lbl_a3d_status.configure(
+            text=f"Loaded 3D STEP ({w:.2f} × {d:.2f} × {h:.2f} mm). Use Rot/Offset or Auto Center XY & Snap Z = 0.",
+            text_color=STATUS_OK,
+        )
+        self._a3d_sync_save_btn()
+        self._a3d_render(hq=True)
+
+    def _a3d_pick_output(self) -> None:
+        init_name = self._a3d_intlib_path.name if self._a3d_intlib_path else "Updated_With_3D.IntLib"
+        chosen = filedialog.asksaveasfilename(
+            initialdir=str(self._a3d_intlib_path.parent if self._a3d_intlib_path else self.output_dir),
+            initialfile=init_name,
+            title="Save Updated .IntLib As",
+            defaultextension=".IntLib",
+            filetypes=[("Altium Integrated Library", "*.IntLib")],
+        )
+        if chosen:
+            self._a3d_output_path = Path(chosen)
+            self.a3d_out_var.set(str(self._a3d_output_path))
+
+    def _a3d_render(self, *, hq: bool = True) -> None:
+        if not hasattr(self, "a3d_canvas") or not self.a3d_canvas.winfo_exists():
+            return
+        cw = max(160, self.a3d_canvas.winfo_width())
+        ch = max(140, self.a3d_canvas.winfo_height())
+        rx, ry, rz, ox, oy, oz = self._a3d_get_transform()
+        fp = self._a3d_selected_fp
+        img = render_3d_with_footprint(
+            self._a3d_raw_mesh,
+            fp.pads_2d if fp else [],
+            fp.tracks_2d if fp else [],
+            fp.arcs_2d if fp else [],
+            cw,
+            ch,
+            rot_x_deg=rx,
+            rot_y_deg=ry,
+            rot_z_deg=rz,
+            offset_x_mm=ox,
+            offset_y_mm=oy,
+            standoff_z_mm=oz,
+            yaw_deg=self._a3d_yaw,
+            pitch_deg=self._a3d_pitch,
+            zoom=self._a3d_zoom,
+            supersample=2 if hq else 1,
+        )
+        photo = ImageTk.PhotoImage(img)
+        self.a3d_canvas.delete("all")
+        self.a3d_canvas.create_image(cw // 2, ch // 2, image=photo, anchor="center")
+        self._a3d_photo = photo
+
+    def _a3d_on_press(self, event) -> None:
+        self._a3d_drag_last = (event.x, event.y)
+
+    def _a3d_on_drag(self, event) -> None:
+        if self._a3d_drag_last is None:
+            return
+        dx = event.x - self._a3d_drag_last[0]
+        dy = event.y - self._a3d_drag_last[1]
+        self._a3d_drag_last = (event.x, event.y)
+        self._a3d_yaw = (self._a3d_yaw + dx * 0.75) % 360.0
+        self._a3d_pitch = max(-85.0, min(89.0, self._a3d_pitch + dy * 0.65))
+        if self._a3d_drag_after is None:
+            self._a3d_drag_after = self.after(16, self._a3d_run_drag)
+
+    def _a3d_run_drag(self) -> None:
+        self._a3d_drag_after = None
+        self._a3d_render(hq=False)
+
+    def _a3d_on_release(self, _event) -> None:
+        self._a3d_drag_last = None
+        if self._a3d_hq_after:
+            try:
+                self.after_cancel(self._a3d_hq_after)
+            except Exception:
+                pass
+        self._a3d_hq_after = self.after(80, lambda: self._a3d_render(hq=True))
+
+    def _a3d_on_wheel(self, event) -> None:
+        factor = 1.12 if event.delta > 0 else (1.0 / 1.12)
+        self._a3d_zoom = max(0.4, min(4.0, self._a3d_zoom * factor))
+        self._a3d_render(hq=True)
+
+    def _a3d_on_configure(self, _event=None) -> None:
+        if self._a3d_resize_after:
+            try:
+                self.after_cancel(self._a3d_resize_after)
+            except Exception:
+                pass
+        self._a3d_resize_after = self.after(60, lambda: self._a3d_render(hq=True))
+
+    def _a3d_start_attach(self) -> None:
+        if not (self._a3d_intlib_path and self._a3d_step_path and self._a3d_selected_fp):
+            return
+        out_p = self._a3d_output_path or self._a3d_intlib_path
+        rx, ry, rz, ox, oy, oz = self._a3d_get_transform()
+        fp_name = self._a3d_selected_fp.footprint_name
+        replace_old = bool(self.a3d_replace_var.get())
+
+        self.btn_a3d_save.configure(state="disabled")
+        self.lbl_a3d_status.configure(
+            text=f"Embedding {self._a3d_step_path.name} into {out_p.name}...",
+            text_color=ALTIUM_BLUE_HOVER,
+        )
+        self._set_status(f"Attaching 3D STEP to {out_p.name}...", ALTIUM_BLUE_HOVER)
+
+        def worker() -> None:
+            try:
+                res = attach_step_to_intlib(
+                    self._a3d_intlib_path,
+                    self._a3d_step_path,
+                    out_p,
+                    footprint_name=fp_name,
+                    rot_x_deg=rx,
+                    rot_y_deg=ry,
+                    rot_z_deg=rz,
+                    offset_x_mm=ox,
+                    offset_y_mm=oy,
+                    standoff_z_mm=oz,
+                    replace_existing=replace_old,
+                )
+                self._safe_after(0, lambda r=res: self._a3d_on_attach_done(r))
+            except Exception as exc:
+                err = str(exc)
+                self._safe_after(0, lambda m=err: self._a3d_on_attach_error(m))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _a3d_on_attach_done(self, res: AttachStepResult) -> None:
+        self._a3d_sync_save_btn()
+        msg = f"✓ Attached {res.step_name} -> {res.output_path.name} ({res.file_size_kb:.0f} KB)"
+        self.lbl_a3d_status.configure(text=msg, text_color=STATUS_OK)
+        self._set_status(msg, STATUS_OK)
+
+    def _a3d_on_attach_error(self, msg: str) -> None:
+        self._a3d_sync_save_btn()
+        self.lbl_a3d_status.configure(text=f"✕ Failed: {msg}", text_color=STATUS_ERR)
+        self._set_status(f"Attach 3D failed: {msg}", STATUS_ERR)
 
     # ------------------------------------------------------------------
     # Clipboard Monitoring
