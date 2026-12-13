@@ -551,6 +551,16 @@ class LcscToIntLibApp(ctk.CTk):
         self._history_count = 0
         self._preview_visible = False
         self._preview_current_path: Path | None = None
+        self._sym_box_3d_mode = False
+        self._sym_box_3d_mesh = None
+        self._sym_box_3d_photo: ImageTk.PhotoImage | None = None
+        self._sym_box_3d_yaw = -38.0
+        self._sym_box_3d_pitch = 32.0
+        self._sym_box_3d_zoom = 1.0
+        self._sym_box_3d_drag_last: tuple[int, int] | None = None
+        self._sym_box_3d_drag_after: str | None = None
+        self._sym_box_3d_hq_after: str | None = None
+        self._sym_box_3d_seq = 0
         self._active_tab = "search"
 
         # Integrate tab state
@@ -1210,6 +1220,7 @@ class LcscToIntLibApp(ctk.CTk):
                 getattr(self, "hits_tree", None),
                 getattr(self, "history_scroll", None),
                 getattr(self, "preview_pane", None),
+                getattr(self, "sym_3d_canvas", None),
             )
             while cur is not None:
                 if cur in inner_targets:
@@ -1763,21 +1774,35 @@ class LcscToIntLibApp(ctk.CTk):
         self.sym_preview_label.place(relx=0.5, rely=0.5, anchor="center")
         self.sym_preview_label.bind("<Button-1>", self._on_preview_card_click)
 
-        # Compact 3D preview button pinned at bottom-left corner of preview box
+        # In-place 3D STEP canvas inside sym_preview_box (shown only when 3D toggle is active)
+        self.sym_3d_canvas = tk.Canvas(
+            self.sym_preview_box,
+            bg="#F7F7F7",
+            bd=0,
+            highlightthickness=0,
+            cursor="fleur",
+        )
+        self.sym_3d_canvas.bind("<ButtonPress-1>", self._on_sym3d_press)
+        self.sym_3d_canvas.bind("<B1-Motion>", self._on_sym3d_drag)
+        self.sym_3d_canvas.bind("<ButtonRelease-1>", self._on_sym3d_release)
+        self.sym_3d_canvas.bind("<Double-Button-1>", self._on_sym3d_reset)
+        self.sym_3d_canvas.bind("<MouseWheel>", self._on_sym3d_wheel)
+
+        # Compact 3D STEP toggle button pinned at bottom-left corner of preview box
         self.btn_preview_3d = ctk.CTkButton(
             self.sym_preview_box,
             text="3D",
-            width=32,
+            width=34,
             height=20,
             corner_radius=2,
             border_width=1,
             border_color=BORDER_INPUT,
-            fg_color=BG_BTN,
+            fg_color=BG_BTN_DISABLED,
             hover_color=ALTIUM_BLUE,
-            text_color=TEXT_PRIMARY,
+            text_color=TEXT_MUTED,
             font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
             state="disabled",
-            command=self._open_3d_preview_for_current_bundle,
+            command=self._toggle_sym_box_3d,
         )
         self.btn_preview_3d.place(relx=0.0, rely=1.0, x=5, y=-5, anchor="sw")
         self.btn_preview_3d.lift()
@@ -2187,46 +2212,162 @@ class LcscToIntLibApp(ctk.CTk):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _open_3d_preview_for_current_bundle(self) -> None:
-        """Preview the currently fetched component's 3D STEP & 2D footprint before exporting."""
-        bundle = self.current_bundle
-        if bundle is None:
+    # ------------------------------------------------------------------
+    # In-Place 3D STEP Viewer inside Top-Right Preview Box (Component Properties)
+    # ------------------------------------------------------------------
+    def _exit_sym_box_3d_mode(self) -> None:
+        self._sym_box_3d_seq += 1
+        self._sym_box_3d_mode = False
+        self.sym_3d_canvas.place_forget()
+        has_step = bool(self.current_bundle and self.current_bundle.step_bytes)
+        self.btn_preview_3d.configure(
+            text="3D",
+            state="normal" if has_step else "disabled",
+            fg_color=ALTIUM_BLUE if has_step else BG_BTN_DISABLED,
+            hover_color=ALTIUM_BLUE_HOVER if has_step else BG_BTN_DISABLED,
+            text_color="#FFFFFF" if has_step else TEXT_MUTED,
+        )
+        self.btn_preview_3d.lift()
+
+    def _toggle_sym_box_3d(self) -> None:
+        if self._sym_box_3d_mode:
+            self._exit_sym_box_3d_mode()
+            self._render_symbol_preview_card()
             return
-        meta = bundle.meta
-        parsed_fp = self.current_parsed_fp
+
+        bundle = self.current_bundle
+        if bundle is None or not bundle.step_bytes:
+            return
+
+        self._sym_box_3d_mode = True
+        self._sym_box_3d_yaw = -38.0
+        self._sym_box_3d_pitch = 32.0
+        self._sym_box_3d_zoom = 1.0
+        back_lbl = "FP" if self._is_user_contributed_preview_mode() else "Sym"
+        self.btn_preview_3d.configure(
+            text=back_lbl,
+            state="normal",
+            fg_color=BG_BTN,
+            hover_color=ALTIUM_BLUE,
+            text_color=TEXT_PRIMARY,
+        )
+        self.sym_3d_canvas.place(relx=0.0, rely=0.0, relwidth=1.0, relheight=1.0)
+        self.btn_preview_3d.lift()
+
+        if self._sym_box_3d_mesh is not None:
+            self._render_sym_box_3d(hq=True)
+            return
+
+        self.sym_3d_canvas.delete("all")
+        self.update_idletasks()
+        cw = max(120, self.sym_3d_canvas.winfo_width())
+        ch = max(80, self.sym_3d_canvas.winfo_height())
+        self.sym_3d_canvas.create_text(
+            cw // 2,
+            ch // 2,
+            text="Loading 3D STEP...",
+            fill="#66666C",
+            font=(FONT_UI, 9),
+        )
+
+        self._sym_box_3d_seq += 1
+        seq = self._sym_box_3d_seq
         step_bytes = bundle.step_bytes
         try:
             rot_z = float(self.rot_z_var.get().replace("°", "").strip() or 0.0)
         except Exception:
             rot_z = 0.0
 
-        self._preview_current_path = None
-        self._show_preview_pane()
-        self.preview_pane.show_loading(meta.title or meta.lcsc_id)
-        self._set_status(f"Loading 3D preview for {meta.title or meta.lcsc_id}...", ALTIUM_BLUE_HOVER)
-
         def worker() -> None:
             try:
-                base_asset = preview_asset_from_parsed_footprint(
-                    parsed_fp, label=meta.title or meta.lcsc_id
-                )
-                mesh_3d = None
-                if step_bytes:
-                    mesh_3d = tessellate_step_to_mesh(step_bytes, rot_z_deg=rot_z)
-                asset = PreviewAsset(
-                    footprint_name=base_asset.footprint_name or meta.package_name or meta.title,
-                    library_label=meta.title or meta.lcsc_id,
-                    mesh_3d=mesh_3d,
-                    pads_2d=base_asset.pads_2d,
-                    tracks_2d=base_asset.tracks_2d,
-                    arcs_2d=base_asset.arcs_2d,
-                )
-                self._safe_after(0, lambda a=asset: self._on_preview_loaded(a))
+                mesh = tessellate_step_to_mesh(step_bytes, rot_z_deg=rot_z)
+                self._safe_after(0, lambda s=seq, m=mesh: self._on_sym_box_3d_loaded(s, m))
             except Exception as exc:
                 err_msg = str(exc)
-                self._safe_after(0, lambda m=err_msg: self._on_preview_error(m))
+                self._safe_after(0, lambda s=seq, e=err_msg: self._on_sym_box_3d_error(s, e))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _on_sym_box_3d_loaded(self, seq: int, mesh) -> None:
+        if seq != self._sym_box_3d_seq or not self._sym_box_3d_mode:
+            return
+        self._sym_box_3d_mesh = mesh
+        self._render_sym_box_3d(hq=True)
+
+    def _on_sym_box_3d_error(self, seq: int, msg: str) -> None:
+        if seq != self._sym_box_3d_seq or not self._sym_box_3d_mode:
+            return
+        self.sym_3d_canvas.delete("all")
+        cw = max(120, self.sym_3d_canvas.winfo_width())
+        ch = max(80, self.sym_3d_canvas.winfo_height())
+        self.sym_3d_canvas.create_text(
+            cw // 2,
+            ch // 2,
+            text=f"3D error:\n{msg[:40]}",
+            fill=STATUS_ERR,
+            font=(FONT_UI, 9),
+        )
+
+    def _render_sym_box_3d(self, *, hq: bool = True) -> None:
+        if not self._sym_box_3d_mode or self._sym_box_3d_mesh is None:
+            return
+        cw = max(120, self.sym_3d_canvas.winfo_width())
+        ch = max(80, self.sym_3d_canvas.winfo_height())
+        img = render_3d_preview(
+            self._sym_box_3d_mesh,
+            cw,
+            ch,
+            yaw_deg=self._sym_box_3d_yaw,
+            pitch_deg=self._sym_box_3d_pitch,
+            zoom=self._sym_box_3d_zoom,
+            supersample=2 if hq else 1,
+        )
+        photo = ImageTk.PhotoImage(img)
+        self.sym_3d_canvas.delete("all")
+        self.sym_3d_canvas.create_image(cw // 2, ch // 2, image=photo, anchor="center")
+        self._sym_box_3d_photo = photo
+        self.btn_preview_3d.lift()
+
+    def _on_sym3d_press(self, event) -> None:
+        self._sym_box_3d_drag_last = (event.x, event.y)
+
+    def _on_sym3d_drag(self, event) -> None:
+        if not self._sym_box_3d_mode or self._sym_box_3d_mesh is None or self._sym_box_3d_drag_last is None:
+            return
+        dx = event.x - self._sym_box_3d_drag_last[0]
+        dy = event.y - self._sym_box_3d_drag_last[1]
+        self._sym_box_3d_drag_last = (event.x, event.y)
+        self._sym_box_3d_yaw = (self._sym_box_3d_yaw + dx * 0.8) % 360.0
+        self._sym_box_3d_pitch = max(-85.0, min(85.0, self._sym_box_3d_pitch + dy * 0.7))
+        if self._sym_box_3d_drag_after is None:
+            self._sym_box_3d_drag_after = self.after(16, self._run_sym3d_drag_render)
+
+    def _run_sym3d_drag_render(self) -> None:
+        self._sym_box_3d_drag_after = None
+        self._render_sym_box_3d(hq=False)
+
+    def _on_sym3d_release(self, _event) -> None:
+        self._sym_box_3d_drag_last = None
+        if self._sym_box_3d_mode and self._sym_box_3d_mesh is not None:
+            if self._sym_box_3d_hq_after:
+                try:
+                    self.after_cancel(self._sym_box_3d_hq_after)
+                except Exception:
+                    pass
+            self._sym_box_3d_hq_after = self.after(80, lambda: self._render_sym_box_3d(hq=True))
+
+    def _on_sym3d_reset(self, _event) -> None:
+        self._sym_box_3d_yaw = -38.0
+        self._sym_box_3d_pitch = 32.0
+        self._sym_box_3d_zoom = 1.0
+        self._render_sym_box_3d(hq=True)
+
+    def _on_sym3d_wheel(self, event) -> None:
+        if not self._sym_box_3d_mode or self._sym_box_3d_mesh is None:
+            return
+        factor = 1.12 if event.delta > 0 else (1.0 / 1.12)
+        self._sym_box_3d_zoom = max(0.45, min(3.5, self._sym_box_3d_zoom * factor))
+        self._render_sym_box_3d(hq=True)
 
     def _on_preview_loaded(self, asset: PreviewAsset) -> None:
         self.preview_pane.set_asset(asset)
@@ -2932,6 +3073,8 @@ class LcscToIntLibApp(ctk.CTk):
         )
 
     def _set_symbol_source(self, source: str) -> None:
+        if self._sym_box_3d_mode:
+            self._exit_sym_box_3d_mode()
         self._symbol_source = source
         self._sym_fetch_seq += 1  # Invalidate any in-flight Celestial fetch from an earlier state
         self._refresh_symbol_buttons()
@@ -2953,6 +3096,8 @@ class LcscToIntLibApp(ctk.CTk):
         tpl = TEMPLATES_BY_LABEL.get(label)
         if tpl is None:
             return
+        if self._sym_box_3d_mode:
+            self._exit_sym_box_3d_mode()
         self._symbol_source = "celestial"
         self._refresh_symbol_buttons()
         self._activate_celestial_template(tpl)
@@ -3130,6 +3275,9 @@ class LcscToIntLibApp(ctk.CTk):
     def _render_symbol_preview_card(self) -> None:
         self._sync_preview_card_mode()
         self._update_pin_safety_badge()
+        if self._sym_box_3d_mode:
+            self._render_sym_box_3d(hq=True)
+            return
         pw = max(176, int(self._sym_card_width) - 16)
         if self._is_user_contributed_preview_mode():
             ph = max(136, min(285, int(self._comp_panel_height) - 94))
@@ -4252,23 +4400,8 @@ class LcscToIntLibApp(ctk.CTk):
             text="EasyEDA" if meta.source == "user_contributed" else "LCSC",
             state="normal" if meta.lcsc_url else "disabled",
         )
-        if bundle.step_bytes:
-            self.btn_preview_3d.configure(
-                text="3D",
-                state="normal",
-                fg_color=ALTIUM_BLUE,
-                hover_color=ALTIUM_BLUE_HOVER,
-                text_color="#FFFFFF",
-            )
-        else:
-            self.btn_preview_3d.configure(
-                text="2D",
-                state="normal",
-                fg_color=BG_BTN,
-                hover_color=ALTIUM_BLUE,
-                text_color=TEXT_PRIMARY,
-            )
-        self.btn_preview_3d.lift()
+        self._sym_box_3d_mesh = None
+        self._exit_sym_box_3d_mode()
 
         out_name = suggested_intlib_filename(meta.title or meta.mpn, meta.lcsc_id)
         self.download_btn.configure(state="normal", text=f"Download  {out_name}")
