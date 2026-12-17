@@ -571,6 +571,7 @@ class LcscToIntLibApp(ctk.CTk):
         self._sym_box_3d_hq_after: str | None = None
         self._sym_box_3d_seq = 0
         self._sym_extra_width_mils: float = 0.0
+        self._sym_extra_height_mils: float = 0.0
         self._active_tab = "search"
 
         # Integrate tab state
@@ -595,6 +596,7 @@ class LcscToIntLibApp(ctk.CTk):
 
         self._init_ttk_styles()
         self._build_ui()
+        self._sync_preview_card_mode()
         self._switch_tab("search")
         self._init_clipboard_baseline()
         self.after(25, self._pump_ui_queue)
@@ -1839,61 +1841,69 @@ class LcscToIntLibApp(ctk.CTk):
         self.btn_preview_3d.place(relx=0.0, rely=1.0, x=5, y=-5, anchor="sw")
         self.btn_preview_3d.lift()
 
-        # Compact live Symbol Width (- / +) spacing control pinned at bottom-right of preview box
-        self.sym_width_pill = ctk.CTkFrame(
-            self.sym_preview_box,
-            height=20,
-            corner_radius=2,
-            border_width=1,
-            border_color=BORDER_INPUT,
-            fg_color=BG_PANEL,
-        )
-        self.sym_width_pill.grid_propagate(False)
-        self.btn_sym_w_dec = ctk.CTkButton(
-            self.sym_width_pill,
-            text="-",
-            width=18,
-            height=18,
-            corner_radius=1,
-            fg_color=BG_BTN,
-            hover_color=ALTIUM_BLUE,
-            text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(family=FONT_MONO, size=11, weight="bold"),
-            command=lambda: self._nudge_sym_width(-200.0),
-        )
-        self.btn_sym_w_dec.pack(side="left", padx=(1, 0), pady=1)
+        # Row 2A (EasyEDA mode only): Dedicated W & H symbol spacing controls
+        self.easyeda_spacing_row = ctk.CTkFrame(sym_card, fg_color="transparent")
+        self.easyeda_spacing_row.grid(row=2, column=0, padx=5, pady=(0, 3), sticky="ew")
+        self.easyeda_spacing_row.grid_columnconfigure(0, weight=1)
+        self.easyeda_spacing_row.grid_columnconfigure(1, weight=1)
 
-        self.btn_sym_width_val = ctk.CTkButton(
-            self.sym_width_pill,
-            text="W Auto",
-            width=46,
-            height=18,
-            corner_radius=1,
-            fg_color="transparent",
-            hover_color=BG_BTN_HOVER,
-            text_color=TEXT_SECONDARY,
-            font=ctk.CTkFont(family=FONT_UI, size=9, weight="bold"),
-            command=self._reset_sym_width,
+        w_grp = ctk.CTkFrame(self.easyeda_spacing_row, fg_color="transparent")
+        w_grp.grid(row=0, column=0, padx=(0, 4), sticky="ew")
+        w_grp.grid_columnconfigure(2, weight=1)
+        ctk.CTkLabel(
+            w_grp, text="W", width=12, anchor="w",
+            font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"), text_color=TEXT_SECONDARY,
+        ).grid(row=0, column=0, padx=(0, 2))
+        ctk.CTkButton(
+            w_grp, text="-", width=20, height=22, corner_radius=2, border_width=1,
+            border_color=BORDER_INPUT, fg_color=BG_BTN, hover_color=ALTIUM_BLUE,
+            text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_MONO, size=11, weight="bold"),
+            command=lambda: self._nudge_sym_dim("w", -200.0),
+        ).grid(row=0, column=1)
+        self.btn_sym_w_val = ctk.CTkButton(
+            w_grp, text="Auto", width=34, height=22, corner_radius=2, border_width=1,
+            border_color=BORDER_INPUT, fg_color=BG_INPUT, hover_color=BG_BTN_HOVER,
+            text_color=TEXT_SECONDARY, font=ctk.CTkFont(family=FONT_UI, size=9, weight="bold"),
+            command=lambda: self._reset_sym_dim("w"),
         )
-        self.btn_sym_width_val.pack(side="left", padx=1, pady=1)
+        self.btn_sym_w_val.grid(row=0, column=2, padx=2, sticky="ew")
+        ctk.CTkButton(
+            w_grp, text="+", width=20, height=22, corner_radius=2, border_width=1,
+            border_color=BORDER_INPUT, fg_color=BG_BTN, hover_color=ALTIUM_BLUE,
+            text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_MONO, size=11, weight="bold"),
+            command=lambda: self._nudge_sym_dim("w", 200.0),
+        ).grid(row=0, column=3)
 
-        self.btn_sym_w_inc = ctk.CTkButton(
-            self.sym_width_pill,
-            text="+",
-            width=18,
-            height=18,
-            corner_radius=1,
-            fg_color=BG_BTN,
-            hover_color=ALTIUM_BLUE,
-            text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(family=FONT_MONO, size=11, weight="bold"),
-            command=lambda: self._nudge_sym_width(200.0),
+        h_grp = ctk.CTkFrame(self.easyeda_spacing_row, fg_color="transparent")
+        h_grp.grid(row=0, column=1, padx=(4, 0), sticky="ew")
+        h_grp.grid_columnconfigure(2, weight=1)
+        ctk.CTkLabel(
+            h_grp, text="H", width=12, anchor="w",
+            font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"), text_color=TEXT_SECONDARY,
+        ).grid(row=0, column=0, padx=(0, 2))
+        ctk.CTkButton(
+            h_grp, text="-", width=20, height=22, corner_radius=2, border_width=1,
+            border_color=BORDER_INPUT, fg_color=BG_BTN, hover_color=ALTIUM_BLUE,
+            text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_MONO, size=11, weight="bold"),
+            command=lambda: self._nudge_sym_dim("h", -200.0),
+        ).grid(row=0, column=1)
+        self.btn_sym_h_val = ctk.CTkButton(
+            h_grp, text="Auto", width=34, height=22, corner_radius=2, border_width=1,
+            border_color=BORDER_INPUT, fg_color=BG_INPUT, hover_color=BG_BTN_HOVER,
+            text_color=TEXT_SECONDARY, font=ctk.CTkFont(family=FONT_UI, size=9, weight="bold"),
+            command=lambda: self._reset_sym_dim("h"),
         )
-        self.btn_sym_w_inc.pack(side="left", padx=(0, 1), pady=1)
+        self.btn_sym_h_val.grid(row=0, column=2, padx=2, sticky="ew")
+        ctk.CTkButton(
+            h_grp, text="+", width=20, height=22, corner_radius=2, border_width=1,
+            border_color=BORDER_INPUT, fg_color=BG_BTN, hover_color=ALTIUM_BLUE,
+            text_color=TEXT_PRIMARY, font=ctk.CTkFont(family=FONT_MONO, size=11, weight="bold"),
+            command=lambda: self._nudge_sym_dim("h", 200.0),
+        ).grid(row=0, column=3)
 
+        # Row 2B (Celestial mode only): Celestial template selector (Resistor, Diode, All...)
         tpl_row = ctk.CTkFrame(sym_card, fg_color="transparent")
         self.sym_tpl_row = tpl_row
-        tpl_row.grid(row=2, column=0, padx=5, pady=(0, 3), sticky="ew")
         tpl_row.grid_columnconfigure(0, weight=1)
 
         self.celestial_tpl_var = ctk.StringVar(value=CELESTIAL_TEMPLATES[0].label)
@@ -2312,7 +2322,6 @@ class LcscToIntLibApp(ctk.CTk):
             text_color="#FFFFFF" if has_step else TEXT_MUTED,
         )
         self.btn_preview_3d.lift()
-        self._sync_sym_width_pill()
 
     def _toggle_sym_box_3d(self) -> None:
         if self._sym_box_3d_mode:
@@ -2338,7 +2347,6 @@ class LcscToIntLibApp(ctk.CTk):
         )
         self.sym_3d_canvas.place(relx=0.0, rely=0.0, relwidth=1.0, relheight=1.0)
         self.btn_preview_3d.lift()
-        self._sync_sym_width_pill()
 
         if self._sym_box_3d_mesh is not None:
             self._render_sym_box_3d(hq=True)
@@ -3683,6 +3691,7 @@ class LcscToIntLibApp(ctk.CTk):
                     self.current_bundle,
                     altium_native_style=bool(self.altium_style_var.get()),
                     extra_sym_width_mils=self._sym_extra_width_mils,
+                    extra_sym_height_mils=self._sym_extra_height_mils,
                 )
                 if self._symbol_source == "easyeda":
                     self._render_symbol_preview_card()
@@ -3717,7 +3726,7 @@ class LcscToIntLibApp(ctk.CTk):
         self._symbol_source = source
         self._sym_fetch_seq += 1  # Invalidate any in-flight Celestial fetch from an earlier state
         self._refresh_symbol_buttons()
-        self._sync_sym_width_pill()
+        self._sync_preview_card_mode()
         if source == "celestial":
             tpl = (
                 self._selected_celestial_tpl
@@ -3840,79 +3849,80 @@ class LcscToIntLibApp(ctk.CTk):
         if not self._is_user_contributed_preview_mode():
             self._open_symbol_compare_dialog()
 
-    def _update_sym_width_label(self) -> None:
-        steps = int(round(self._sym_extra_width_mils / 200.0))
-        if steps == 0:
-            self.btn_sym_width_val.configure(text="W Auto", text_color=TEXT_SECONDARY)
-        else:
-            sign = "+" if steps > 0 else ""
-            self.btn_sym_width_val.configure(text=f"W {sign}{steps}", text_color="#FFFFFF")
+    def _update_sym_dim_labels(self) -> None:
+        for dim, val, btn in (
+            ("w", self._sym_extra_width_mils, self.btn_sym_w_val),
+            ("h", self._sym_extra_height_mils, self.btn_sym_h_val),
+        ):
+            steps = int(round(val / 200.0))
+            if steps == 0:
+                btn.configure(text="Auto", text_color=TEXT_SECONDARY, fg_color=BG_INPUT)
+            else:
+                sign = "+" if steps > 0 else ""
+                btn.configure(text=f"{sign}{steps}", text_color="#FFFFFF", fg_color=ALTIUM_BLUE)
 
-    def _nudge_sym_width(self, delta_mils: float) -> None:
+    def _rebuild_easyeda_spacing_preview(self) -> None:
         if self.current_bundle is None:
             return
-        new_val = max(-400.0, min(1200.0, self._sym_extra_width_mils + float(delta_mils)))
-        if new_val == self._sym_extra_width_mils:
-            return
-        self._sym_extra_width_mils = new_val
-        self._update_sym_width_label()
         try:
             self.current_easyeda_sym, self.current_parsed_sym = build_preview_symbol(
                 self.current_bundle,
                 altium_native_style=bool(self.altium_style_var.get()),
                 extra_sym_width_mils=self._sym_extra_width_mils,
+                extra_sym_height_mils=self._sym_extra_height_mils,
             )
             if self._symbol_source == "easyeda":
                 self._render_symbol_preview_card()
         except Exception:
             pass
 
-    def _reset_sym_width(self) -> None:
-        if self._sym_extra_width_mils == 0.0:
+    def _nudge_sym_dim(self, dim: str, delta_mils: float) -> None:
+        if self.current_bundle is None:
             return
-        self._sym_extra_width_mils = 0.0
-        self._update_sym_width_label()
-        if self.current_bundle is not None:
-            try:
-                self.current_easyeda_sym, self.current_parsed_sym = build_preview_symbol(
-                    self.current_bundle,
-                    altium_native_style=bool(self.altium_style_var.get()),
-                    extra_sym_width_mils=0.0,
-                )
-                if self._symbol_source == "easyeda":
-                    self._render_symbol_preview_card()
-            except Exception:
-                pass
-
-    def _sync_sym_width_pill(self) -> None:
-        if not hasattr(self, "sym_width_pill"):
-            return
-        show = (
-            self.current_bundle is not None
-            and not self._is_user_contributed_preview_mode()
-            and not self._sym_box_3d_mode
-            and self._symbol_source == "easyeda"
-        )
-        if show:
-            self.sym_width_pill.place(relx=1.0, rely=1.0, x=-5, y=-5, anchor="se")
-            self.sym_width_pill.lift()
+        if dim == "w":
+            nxt = max(-400.0, min(1200.0, self._sym_extra_width_mils + float(delta_mils)))
+            if nxt == self._sym_extra_width_mils:
+                return
+            self._sym_extra_width_mils = nxt
         else:
-            self.sym_width_pill.place_forget()
+            nxt = max(-400.0, min(1200.0, self._sym_extra_height_mils + float(delta_mils)))
+            if nxt == self._sym_extra_height_mils:
+                return
+            self._sym_extra_height_mils = nxt
+        self._update_sym_dim_labels()
+        self._rebuild_easyeda_spacing_preview()
+
+    def _reset_sym_dim(self, dim: str) -> None:
+        if dim == "w":
+            if self._sym_extra_width_mils == 0.0:
+                return
+            self._sym_extra_width_mils = 0.0
+        else:
+            if self._sym_extra_height_mils == 0.0:
+                return
+            self._sym_extra_height_mils = 0.0
+        self._update_sym_dim_labels()
+        self._rebuild_easyeda_spacing_preview()
 
     def _sync_preview_card_mode(self) -> None:
         if self._is_user_contributed_preview_mode():
             self.sym_hdr.grid_remove()
             self.sym_tpl_row.grid_remove()
+            self.easyeda_spacing_row.grid_remove()
             self.uc_fp_hdr.grid(row=0, column=0, padx=5, pady=(5, 4), sticky="ew")
             self.sym_preview_box.configure(fg_color="#1C1C1E")
             self.sym_preview_label.configure(cursor="")
         else:
             self.uc_fp_hdr.grid_remove()
             self.sym_hdr.grid(row=0, column=0, padx=5, pady=(5, 4), sticky="ew")
-            self.sym_tpl_row.grid(row=2, column=0, padx=5, pady=(0, 3), sticky="ew")
+            if self._symbol_source == "celestial":
+                self.easyeda_spacing_row.grid_remove()
+                self.sym_tpl_row.grid(row=2, column=0, padx=5, pady=(0, 3), sticky="ew")
+            else:
+                self.sym_tpl_row.grid_remove()
+                self.easyeda_spacing_row.grid(row=2, column=0, padx=5, pady=(0, 3), sticky="ew")
             self.sym_preview_box.configure(fg_color="#FAF9F0")
             self.sym_preview_label.configure(cursor="hand2")
-        self._sync_sym_width_pill()
 
     def _update_pin_safety_badge(self) -> None:
         if self._is_user_contributed_preview_mode():
@@ -3971,7 +3981,6 @@ class LcscToIntLibApp(ctk.CTk):
         self._sym_preview_ctk = new_img
         if hasattr(self, "btn_preview_3d"):
             self.btn_preview_3d.lift()
-        self._sync_sym_width_pill()
 
     def _render_symbol_preview_card(self) -> None:
         self._sync_preview_card_mode()
@@ -5055,12 +5064,14 @@ class LcscToIntLibApp(ctk.CTk):
         self._sym_fetch_seq += 1  # Cancel any stale background Celestial fetch from previous part
         self.current_celestial_sym = None
         self._sym_extra_width_mils = 0.0
-        self._update_sym_width_label()
+        self._sym_extra_height_mils = 0.0
+        self._update_sym_dim_labels()
         try:
             self.current_easyeda_sym, self.current_parsed_sym = build_preview_symbol(
                 bundle,
                 altium_native_style=bool(self.altium_style_var.get()),
                 extra_sym_width_mils=0.0,
+                extra_sym_height_mils=0.0,
             )
             self.current_parsed_fp = parse_easyeda_footprint(
                 bundle.raw_result, fallback_name=f"{meta.lcsc_id}_FP"
@@ -5123,6 +5134,7 @@ class LcscToIntLibApp(ctk.CTk):
         save_datasheet_dir = self.datasheet_dir if self.save_datasheet_var.get() else None
         altium_style = bool(self.altium_style_var.get())
         extra_sym_w = float(self._sym_extra_width_mils)
+        extra_sym_h = float(self._sym_extra_height_mils)
         rot_str = self.rot_z_var.get().replace("°", "").strip()
         extra_rot_z = float(rot_str or 0.0)
 
@@ -5158,6 +5170,7 @@ class LcscToIntLibApp(ctk.CTk):
                     altium_native_style=altium_style,
                     extra_rot_z_deg=extra_rot_z,
                     extra_sym_width_mils=extra_sym_w,
+                    extra_sym_height_mils=extra_sym_h,
                     celestial_template=cel_tpl,
                     celestial_pin_map=cel_map,
                     datasheet_output_dir=save_datasheet_dir,
