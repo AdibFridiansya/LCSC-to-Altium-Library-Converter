@@ -1849,7 +1849,7 @@ class LcscToIntLibApp(ctk.CTk):
 
         # Row 2A (EasyEDA mode only): Dedicated W & H symbol spacing controls
         self.easyeda_spacing_row = ctk.CTkFrame(sym_card, fg_color="transparent")
-        self.easyeda_spacing_row.grid(row=2, column=0, padx=5, pady=(0, 3), sticky="ew")
+        self.easyeda_spacing_row.grid(row=2, column=0, padx=5, pady=(0, 5), sticky="ew")
         self.easyeda_spacing_row.grid_columnconfigure(0, weight=1)
         self.easyeda_spacing_row.grid_columnconfigure(1, weight=1)
 
@@ -1953,7 +1953,6 @@ class LcscToIntLibApp(ctk.CTk):
             font=ctk.CTkFont(family=FONT_UI, size=9),
             text_color=TEXT_MUTED,
         )
-        self.lbl_pin_safety.grid(row=3, column=0, padx=6, pady=(0, 4), sticky="ew")
 
         # Unified Altium Blue vertical slider between Component Properties & Export
         def _comp_panel_bounds() -> tuple[int, int]:
@@ -3923,10 +3922,10 @@ class LcscToIntLibApp(ctk.CTk):
             self.sym_hdr.grid(row=0, column=0, padx=5, pady=(5, 4), sticky="ew")
             if self._symbol_source == "celestial":
                 self.easyeda_spacing_row.grid_remove()
-                self.sym_tpl_row.grid(row=2, column=0, padx=5, pady=(0, 3), sticky="ew")
+                self.sym_tpl_row.grid(row=2, column=0, padx=5, pady=(0, 5), sticky="ew")
             else:
                 self.sym_tpl_row.grid_remove()
-                self.easyeda_spacing_row.grid(row=2, column=0, padx=5, pady=(0, 3), sticky="ew")
+                self.easyeda_spacing_row.grid(row=2, column=0, padx=5, pady=(0, 5), sticky="ew")
             self.sym_preview_box.configure(fg_color="#FAF9F0")
             self.sym_preview_label.configure(cursor="hand2")
 
@@ -3996,7 +3995,7 @@ class LcscToIntLibApp(ctk.CTk):
             return
         pw = max(176, int(self._sym_card_width) - 16)
         if self._is_user_contributed_preview_mode():
-            ph = max(136, min(285, int(self._comp_panel_height) - 94))
+            ph = max(150, min(295, int(self._comp_panel_height) - 78))
             try:
                 fp = self.current_parsed_fp
                 if fp is None:
@@ -4019,7 +4018,7 @@ class LcscToIntLibApp(ctk.CTk):
                 )
             return
 
-        ph = max(108, min(260, int(self._comp_panel_height) - 124))
+        ph = max(122, min(278, int(self._comp_panel_height) - 106))
         try:
             if self._symbol_source == "celestial":
                 sym = self.current_celestial_sym
