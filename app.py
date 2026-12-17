@@ -211,7 +211,7 @@ class AltiumPreviewPane(ctk.CTkFrame):
         self._last_canvas_size: tuple[int, int] = (0, 0)
         self._loading = False
 
-        # Header strip (exact Altium Footprint panel style: "Footprint | <name> | Hide")
+        # Header strip (clean Altium Dark Gray panel header: "FOOTPRINT  •  <name>  |  Hide")
         hdr = ctk.CTkFrame(self, fg_color=BG_HEADER, corner_radius=0, height=24)
         hdr.grid(row=0, column=0, sticky="ew")
         hdr.grid_propagate(False)
@@ -219,11 +219,9 @@ class AltiumPreviewPane(ctk.CTkFrame):
 
         ctk.CTkLabel(
             hdr,
-            text="Footprint",
+            text="FOOTPRINT",
             font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
-            text_color=TEXT_PRIMARY,
-            fg_color="#4C566A",
-            corner_radius=0,
+            text_color=TEXT_SECONDARY,
             padx=8,
         ).grid(row=0, column=0, sticky="ns")
 
@@ -231,24 +229,24 @@ class AltiumPreviewPane(ctk.CTkFrame):
             hdr,
             text="—",
             font=ctk.CTkFont(family=FONT_UI, size=10),
-            text_color=TEXT_SECONDARY,
+            text_color=TEXT_PRIMARY,
             anchor="w",
         )
-        self.hdr_name.grid(row=0, column=1, padx=6, sticky="ew")
+        self.hdr_name.grid(row=0, column=1, padx=(2, 6), sticky="ew")
 
         hide_btn = ctk.CTkButton(
             hdr,
             text="Hide",
-            width=36,
-            height=20,
-            corner_radius=1,
-            fg_color="transparent",
-            hover_color=BG_BTN_HOVER,
-            text_color="#6CB4EE",
-            font=ctk.CTkFont(family=FONT_UI, size=10, underline=True),
+            width=38,
+            height=18,
+            corner_radius=2,
+            fg_color=BG_BTN,
+            hover_color=ALTIUM_BLUE,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_UI, size=9, weight="bold"),
             command=self._on_hide,
         )
-        hide_btn.grid(row=0, column=2, padx=(0, 4))
+        hide_btn.grid(row=0, column=2, padx=(0, 4), pady=3)
 
         # Canvas viewport
         self.canvas_host = ctk.CTkFrame(self, fg_color="#F7F7F7", corner_radius=0, border_width=1, border_color=BORDER_PANEL)
@@ -265,12 +263,12 @@ class AltiumPreviewPane(ctk.CTkFrame):
         )
         self.canvas.grid(row=0, column=0, sticky="nsew")
 
-        # Floating bottom-left 2D / 3D toggle button (exact Altium style!)
+        # Floating bottom-left 2D / 3D toggle button (matching top-right preview control)
         self.mode_btn = ctk.CTkButton(
             self.canvas_host,
             text="2D",
-            width=32,
-            height=26,
+            width=34,
+            height=22,
             corner_radius=2,
             border_width=1,
             border_color="#8C99AD",
@@ -280,7 +278,7 @@ class AltiumPreviewPane(ctk.CTkFrame):
             font=ctk.CTkFont(family=FONT_UI, size=10, weight="bold"),
             command=self._toggle_mode,
         )
-        self.mode_btn.place(relx=0.0, rely=1.0, x=8, y=-8, anchor="sw")
+        self.mode_btn.place(relx=0.0, rely=1.0, x=6, y=-6, anchor="sw")
 
         # Footer info
         footer = ctk.CTkFrame(self, fg_color="transparent")
@@ -378,16 +376,23 @@ class AltiumPreviewPane(ctk.CTkFrame):
             short_fp = short_fp[:20] + "..."
         self.hdr_name.configure(text=short_fp)
         self.lbl_fp.configure(text=asset.footprint_name)
+        self._update_footer_subtitle()
+        self._render(hq=True)
 
-        if asset.mesh_3d is not None:
-            sx, sy, sz = asset.mesh_3d.size_mm
+    def _update_footer_subtitle(self) -> None:
+        if self._asset is None:
+            return
+        if self._mode == "3D" and self._asset.mesh_3d is not None:
+            sx, sy, sz = self._asset.mesh_3d.size_mm
             self.lbl_dims.configure(
-                text=f"{sx:.2f} × {sy:.2f} × {sz:.2f} mm  •  Drag to rotate"
+                text=f"{sx:.2f} × {sy:.2f} × {sz:.2f} mm  •  Drag: Rotate  •  Scroll: Zoom"
             )
         else:
-            self.lbl_dims.configure(text="2D Footprint only (no embedded STEP)")
-
-        self._render(hq=True)
+            n_pads = len(self._asset.pads_2d)
+            suffix = "  •  No 3D STEP" if self._asset.mesh_3d is None else ""
+            self.lbl_dims.configure(
+                text=f"{n_pads} Pads{suffix}  •  Scroll: Zoom  •  Dbl-click: Reset"
+            )
 
     def _sync_mode_button(self) -> None:
         if self._mode == "3D":
@@ -419,6 +424,7 @@ class AltiumPreviewPane(ctk.CTkFrame):
             else:
                 return
         self._sync_mode_button()
+        self._update_footer_subtitle()
         self._render(hq=True)
 
     def _on_press(self, event) -> None:
@@ -483,8 +489,8 @@ class AltiumPreviewPane(ctk.CTkFrame):
                 supersample=2 if hq else 1,
             )
         else:
-            self.canvas.configure(bg="#1C1C1E")
-            self.canvas_host.configure(fg_color="#1C1C1E")
+            self.canvas.configure(bg="#000000")
+            self.canvas_host.configure(fg_color="#000000")
             img = render_2d_footprint_preview(
                 self._asset,
                 w,
@@ -3910,7 +3916,7 @@ class LcscToIntLibApp(ctk.CTk):
             self.sym_tpl_row.grid_remove()
             self.easyeda_spacing_row.grid_remove()
             self.uc_fp_hdr.grid(row=0, column=0, padx=5, pady=(5, 4), sticky="ew")
-            self.sym_preview_box.configure(fg_color="#1C1C1E")
+            self.sym_preview_box.configure(fg_color="#000000")
             self.sym_preview_label.configure(cursor="")
         else:
             self.uc_fp_hdr.grid_remove()

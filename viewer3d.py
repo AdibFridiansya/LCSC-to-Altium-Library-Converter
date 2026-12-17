@@ -12,7 +12,7 @@ from typing import Any
 
 import geometer
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from altium_monkey import AltiumIntLib, AltiumPcbLib, PcbLayer
 
@@ -262,37 +262,62 @@ def load_preview_from_intlib(intlib_path: Path | str) -> PreviewAsset:
 
 
 def _extract_2d_primitives(fp: Any) -> tuple[list[dict], list[dict], list[dict]]:
-    """Extract simple mil-space 2D primitives from an AltiumPcbFootprint."""
+    """Extract mil-space 2D primitives from an AltiumPcbFootprint using exact altium_monkey properties."""
     pads: list[dict] = []
     for pad in getattr(fp, "pads", []) or []:
-        x = float(getattr(pad, "x", 0)) / 10000.0
-        y = float(getattr(pad, "y", 0)) / 10000.0
-        w = float(getattr(pad, "size_x", getattr(pad, "x_size_top", 200000))) / 10000.0
-        h = float(getattr(pad, "size_y", getattr(pad, "y_size_top", 200000))) / 10000.0
-        hole = float(getattr(pad, "hole_size", 0)) / 10000.0
+        x = float(getattr(pad, "x_mils", 0.0) or 0.0)
+        y = float(getattr(pad, "y_mils", 0.0) or 0.0)
+        raw_w = getattr(pad, "top_width", None)
+        raw_h = getattr(pad, "top_height", None)
+        if raw_w is not None:
+            w = float(raw_w) / 10000.0
+        else:
+            w = float(getattr(pad, "size_x", 600000)) / 10000.0
+        if raw_h is not None:
+            h = float(raw_h) / 10000.0
+        else:
+            h = float(getattr(pad, "size_y", 600000)) / 10000.0
+        hole = float(getattr(pad, "hole_size_mils", getattr(pad, "hole_size", 0) / 10000.0) or 0.0)
         rot = float(getattr(pad, "rotation", 0.0) or 0.0)
-        layer = int(getattr(pad, "layer", 1) or 1)
-        shape = int(getattr(pad, "shape", getattr(pad, "shape_top", 2)) or 2)
-        pads.append({"x": x, "y": y, "w": max(w, 4.0), "h": max(h, 4.0), "hole": hole, "rot": rot, "layer": layer, "shape": shape})
+        layer_raw = getattr(pad, "layer", PcbLayer.TOP)
+        layer = int(layer_raw.value) if hasattr(layer_raw, "value") else int(layer_raw or 1)
+        shape_raw = getattr(pad, "top_shape", getattr(pad, "shape", 1))
+        shape = int(shape_raw.value) if hasattr(shape_raw, "value") else int(shape_raw or 1)
+        name = str(getattr(pad, "designator", "") or "").strip()
+        pads.append(
+            {
+                "name": name,
+                "x": x,
+                "y": y,
+                "w": max(w, 4.0),
+                "h": max(h, 4.0),
+                "hole": max(0.0, hole),
+                "rot": rot,
+                "layer": layer,
+                "shape": shape,
+            }
+        )
 
     tracks: list[dict] = []
     for tr in getattr(fp, "tracks", []) or []:
-        x1 = float(getattr(tr, "x1", 0)) / 10000.0
-        y1 = float(getattr(tr, "y1", 0)) / 10000.0
-        x2 = float(getattr(tr, "x2", 0)) / 10000.0
-        y2 = float(getattr(tr, "y2", 0)) / 10000.0
-        w = max(float(getattr(tr, "width", 50000)) / 10000.0, 2.0)
-        layer = int(getattr(tr, "layer", int(PcbLayer.TOP_OVERLAY)) or int(PcbLayer.TOP_OVERLAY))
+        x1 = float(getattr(tr, "start_x_mils", getattr(tr, "x1_mils", 0.0)) or 0.0)
+        y1 = float(getattr(tr, "start_y_mils", getattr(tr, "y1_mils", 0.0)) or 0.0)
+        x2 = float(getattr(tr, "end_x_mils", getattr(tr, "x2_mils", 0.0)) or 0.0)
+        y2 = float(getattr(tr, "end_y_mils", getattr(tr, "y2_mils", 0.0)) or 0.0)
+        w = max(float(getattr(tr, "width_mils", 6.0) or 6.0), 2.0)
+        layer_raw = getattr(tr, "layer", PcbLayer.TOP_OVERLAY)
+        layer = int(layer_raw.value) if hasattr(layer_raw, "value") else int(layer_raw or int(PcbLayer.TOP_OVERLAY))
         tracks.append({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "w": w, "layer": layer})
 
     arcs: list[dict] = []
     for arc in getattr(fp, "arcs", []) or []:
-        cx = float(getattr(arc, "x", getattr(arc, "center_x", 0))) / 10000.0
-        cy = float(getattr(arc, "y", getattr(arc, "center_y", 0))) / 10000.0
-        r = float(getattr(arc, "radius", 0)) / 10000.0
+        cx = float(getattr(arc, "center_x_mils", getattr(arc, "x_mils", 0.0)) or 0.0)
+        cy = float(getattr(arc, "center_y_mils", getattr(arc, "y_mils", 0.0)) or 0.0)
+        r = float(getattr(arc, "radius_mils", 0.0) or 0.0)
         sa = float(getattr(arc, "start_angle", 0.0) or 0.0)
         ea = float(getattr(arc, "end_angle", 360.0) or 360.0)
-        layer = int(getattr(arc, "layer", int(PcbLayer.TOP_OVERLAY)) or int(PcbLayer.TOP_OVERLAY))
+        layer_raw = getattr(arc, "layer", PcbLayer.TOP_OVERLAY)
+        layer = int(layer_raw.value) if hasattr(layer_raw, "value") else int(layer_raw or int(PcbLayer.TOP_OVERLAY))
         if r > 0.5:
             arcs.append({"cx": cx, "cy": cy, "r": r, "sa": sa, "ea": ea, "layer": layer})
 
@@ -410,6 +435,25 @@ def render_3d_preview(
     return img
 
 
+_FONT_CACHE_2D: dict[int, Any] = {}
+
+
+def _get_2d_font(px_size: int) -> Any:
+    sz = max(9, min(36, int(px_size)))
+    cached = _FONT_CACHE_2D.get(sz)
+    if cached is not None:
+        return cached
+    try:
+        font = ImageFont.truetype("segoeui.ttf", sz)
+    except Exception:
+        try:
+            font = ImageFont.truetype("arial.ttf", sz)
+        except Exception:
+            font = ImageFont.load_default()
+    _FONT_CACHE_2D[sz] = font
+    return font
+
+
 def render_2d_footprint_preview(
     asset: PreviewAsset,
     width: int,
@@ -417,14 +461,18 @@ def render_2d_footprint_preview(
     *,
     zoom: float = 1.0,
 ) -> Image.Image:
-    """Render Altium-style 2D PCB Footprint preview (dark canvas, red pads, yellow silkscreen)."""
+    """Render authentic Altium Designer 2D PCB Footprint preview (jet-black grid, magenta hatch, silver/red pads, teal holes, yellow silkscreen)."""
     w = max(64, int(width))
     h = max(64, int(height))
-    img = Image.new("RGB", (w, h), (28, 28, 30))
+    ss = 2
+    rw, rh = w * ss, h * ss
+    img = Image.new("RGB", (rw, rh), (0, 0, 0))
     draw = ImageDraw.Draw(img)
 
     xs: list[float] = []
     ys: list[float] = []
+    body_xs: list[float] = []
+    body_ys: list[float] = []
     for p in asset.pads_2d:
         r = max(p["w"], p["h"]) * 0.5
         xs.extend([p["x"] - r, p["x"] + r])
@@ -432,13 +480,19 @@ def render_2d_footprint_preview(
     for tr in asset.tracks_2d:
         xs.extend([tr["x1"], tr["x2"]])
         ys.extend([tr["y1"], tr["y2"]])
+        if tr["layer"] in (int(PcbLayer.TOP_OVERLAY), int(PcbLayer.MECHANICAL_13), int(PcbLayer.MECHANICAL_15), int(PcbLayer.MECHANICAL_1)):
+            body_xs.extend([tr["x1"], tr["x2"]])
+            body_ys.extend([tr["y1"], tr["y2"]])
     for a in asset.arcs_2d:
         xs.extend([a["cx"] - a["r"], a["cx"] + a["r"]])
         ys.extend([a["cy"] - a["r"], a["cy"] + a["r"]])
+        if a["layer"] in (int(PcbLayer.TOP_OVERLAY), int(PcbLayer.MECHANICAL_13), int(PcbLayer.MECHANICAL_15), int(PcbLayer.MECHANICAL_1)):
+            body_xs.extend([a["cx"] - a["r"], a["cx"] + a["r"]])
+            body_ys.extend([a["cy"] - a["r"], a["cy"] + a["r"]])
 
     if not xs or not ys:
-        draw.text((w // 2 - 42, h // 2 - 6), "No 2D Footprint", fill=(140, 140, 145))
-        return img
+        draw.text((rw // 2 - 42 * ss, rh // 2 - 6 * ss), "No 2D Footprint", fill=(140, 140, 145))
+        return img.resize((w, h), Image.Resampling.LANCZOS)
 
     min_x, max_x = min(xs), max(xs)
     min_y, max_y = min(ys), max(ys)
@@ -446,53 +500,65 @@ def render_2d_footprint_preview(
     span_y = max(max_y - min_y, 20.0)
     cx = (min_x + max_x) * 0.5
     cy = (min_y + max_y) * 0.5
-    scale = min((w * 0.76) / span_x, (h * 0.76) / span_y) * zoom
+    scale = min((rw * 0.76) / span_x, (rh * 0.76) / span_y) * zoom
 
     def to_px(mx: float, my: float) -> tuple[float, float]:
-        return (w * 0.5 + (mx - cx) * scale, h * 0.5 - (my - cy) * scale)
+        return (rw * 0.5 + (mx - cx) * scale, rh * 0.5 - (my - cy) * scale)
 
-    # Subtle crosshair origin
+    # 1. Subtle Altium PCB dot grid
+    grid_step_px = 22 * ss
     ox, oy = to_px(0.0, 0.0)
-    draw.line((ox - 8, oy, ox + 8, oy), fill=(70, 70, 76), width=1)
-    draw.line((ox, oy - 8, ox, oy + 8), fill=(70, 70, 76), width=1)
+    gx0 = ox % grid_step_px
+    gy0 = oy % grid_step_px
+    gx = gx0
+    while gx < rw:
+        gy = gy0
+        while gy < rh:
+            draw.point((int(gx), int(gy)), fill=(34, 36, 40))
+            gy += grid_step_px
+        gx += grid_step_px
 
-    # Layer colors (Altium standard)
+    # 2. Altium diagonal magenta courtyard / 3D body hatch inside body envelope
+    env_xs = body_xs if (body_xs and body_ys) else xs
+    env_ys = body_ys if (body_xs and body_ys) else ys
+    bx0, by1 = to_px(min(env_xs), min(env_ys))
+    bx1, by0 = to_px(max(env_xs), max(env_ys))
+    if bx1 > bx0 + 8 and by1 > by0 + 8:
+        bw_px = bx1 - bx0
+        bh_px = by1 - by0
+        hatch_step = 6 * ss
+        d_max = bw_px + bh_px
+        d = hatch_step
+        while d < d_max:
+            x_top = bx0 + d
+            y_top = by0
+            if x_top > bx1:
+                y_top = by0 + (x_top - bx1)
+                x_top = bx1
+            x_bot = bx0
+            y_bot = by0 + d
+            if y_bot > by1:
+                x_bot = bx0 + (y_bot - by1)
+                y_bot = by1
+            draw.line((x_top, y_top, x_bot, y_bot), fill=(138, 0, 138), width=ss)
+            d += hatch_step
+
+    # Layer colors (authentic Altium Designer PCB colors)
     layer_colors = {
-        int(PcbLayer.TOP): (210, 55, 55),
-        int(PcbLayer.BOTTOM): (55, 115, 220),
-        int(PcbLayer.MULTI_LAYER): (185, 155, 70),
-        int(PcbLayer.TOP_OVERLAY): (230, 205, 65),
-        int(PcbLayer.BOTTOM_OVERLAY): (110, 190, 90),
-        int(PcbLayer.MECHANICAL_13): (180, 95, 190),
-        int(PcbLayer.MECHANICAL_15): (180, 95, 190),
-        int(PcbLayer.MECHANICAL_1): (160, 95, 180),
+        int(PcbLayer.TOP): (212, 34, 34),
+        int(PcbLayer.BOTTOM): (48, 110, 225),
+        int(PcbLayer.MULTI_LAYER): (188, 188, 192),
+        int(PcbLayer.TOP_OVERLAY): (255, 240, 0),
+        int(PcbLayer.BOTTOM_OVERLAY): (110, 210, 110),
+        int(PcbLayer.MECHANICAL_13): (210, 0, 210),
+        int(PcbLayer.MECHANICAL_15): (210, 0, 210),
+        int(PcbLayer.MECHANICAL_1): (200, 0, 200),
     }
 
-    # Draw mechanical/silkscreen tracks
-    for tr in asset.tracks_2d:
-        col = layer_colors.get(tr["layer"], (165, 165, 170))
-        pw = max(1, int(round(tr["w"] * scale)))
-        p1 = to_px(tr["x1"], tr["y1"])
-        p2 = to_px(tr["x2"], tr["y2"])
-        draw.line((p1[0], p1[1], p2[0], p2[1]), fill=col, width=pw)
-
-    # Draw arcs/circles
-    for a in asset.arcs_2d:
-        col = layer_colors.get(a["layer"], (230, 205, 65))
-        r_px = a["r"] * scale
-        px, py = to_px(a["cx"], a["cy"])
-        bbox = [px - r_px, py - r_px, px + r_px, py + r_px]
-        if abs(a["ea"] - a["sa"]) >= 359.0 or abs(a["ea"] - a["sa"]) < 0.1:
-            draw.ellipse(bbox, outline=col, width=1)
-        else:
-            # PIL angles are CW from +X; Altium angles are CCW from +X
-            draw.arc(bbox, start=-a["ea"], end=-a["sa"], fill=col, width=1)
-
-    # Draw pads on top
+    # 3. Draw Pads (Altium silver-gray TH w/ teal hole, crimson red Top SMD)
     for p in asset.pads_2d:
-        col = layer_colors.get(p["layer"], (210, 55, 55))
-        if p["hole"] > 0.1:
-            col = (190, 160, 75)
+        is_th = p["hole"] > 0.1
+        col = (188, 188, 192) if is_th else layer_colors.get(p["layer"], (212, 34, 34))
         px, py = to_px(p["x"], p["y"])
         hw = p["w"] * 0.5 * scale
         hh = p["h"] * 0.5 * scale
@@ -505,11 +571,44 @@ def render_2d_footprint_preview(
             pts = [(px + dx * cr + dy * sr, py - dx * sr + dy * cr) for dx, dy in corners]
             draw.polygon(pts, fill=col)
 
-        if p["hole"] > 0.1:
-            hr = p["hole"] * 0.5 * scale
-            draw.ellipse([px - hr, py - hr, px + hr, py + hr], fill=(28, 28, 30), outline=(110, 110, 115))
+        if is_th:
+            hr = max(2.0 * ss, min(min(hw, hh) * 0.85, p["hole"] * 0.5 * scale))
+            draw.ellipse([px - hr, py - hr, px + hr, py + hr], fill=(0, 138, 138))
 
-    return img
+        # Centered Pad Designator (Altium style: legible cream-yellow inside pads)
+        pname = str(p.get("name", "") or "").strip()
+        if pname and min(hw, hh) >= 7.0 * ss:
+            fnt = _get_2d_font(int(max(8 * ss, min(14 * ss, min(hw, hh) * 0.78))))
+            try:
+                draw.text((px, py), pname, fill=(245, 235, 165), font=fnt, anchor="mm")
+            except Exception:
+                draw.text((px - 3 * ss, py - 5 * ss), pname, fill=(245, 235, 165), font=fnt)
+
+    # 4. Draw Bright Yellow Silkscreen & Mechanical outlines on top
+    for tr in asset.tracks_2d:
+        col = layer_colors.get(tr["layer"], (255, 240, 0))
+        pw = max(2 * ss, int(round(tr["w"] * scale)))
+        p1 = to_px(tr["x1"], tr["y1"])
+        p2 = to_px(tr["x2"], tr["y2"])
+        draw.line((p1[0], p1[1], p2[0], p2[1]), fill=col, width=pw)
+
+    for a in asset.arcs_2d:
+        col = layer_colors.get(a["layer"], (255, 240, 0))
+        r_px = a["r"] * scale
+        px, py = to_px(a["cx"], a["cy"])
+        bbox = [px - r_px, py - r_px, px + r_px, py + r_px]
+        aw = max(2 * ss, int(round(0.22 * scale)))
+        if abs(a["ea"] - a["sa"]) >= 359.0 or abs(a["ea"] - a["sa"]) < 0.1:
+            draw.ellipse(bbox, outline=col, width=aw)
+        else:
+            # PIL angles are CW from +X; Altium angles are CCW from +X
+            draw.arc(bbox, start=-a["ea"], end=-a["sa"], fill=col, width=aw)
+
+    # 5. Origin Crosshair (0, 0)
+    draw.line((ox - 7 * ss, oy, ox + 7 * ss, oy), fill=(85, 85, 92), width=ss)
+    draw.line((ox, oy - 7 * ss, ox, oy + 7 * ss), fill=(85, 85, 92), width=ss)
+
+    return img.resize((w, h), Image.Resampling.LANCZOS)
 
 
 def preview_asset_from_parsed_footprint(parsed_fp, *, label: str = "") -> PreviewAsset:
@@ -536,6 +635,7 @@ def preview_asset_from_parsed_footprint(parsed_fp, *, label: str = "") -> Previe
             shape_code = 1 if shp in ("ELLIPSE", "OVAL", "ROUND", "CIRCLE") else 2
             pads_2d.append(
                 {
+                    "name": str(getattr(p, "designator", "") or "").strip(),
                     "x": float(p.x_mils),
                     "y": float(p.y_mils),
                     "w": max(4.0, float(p.width_mils)),
