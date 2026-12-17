@@ -47,12 +47,20 @@ def _extract_fp_2d(fp) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list
     arcs_2d: list[dict[str, Any]] = []
 
     for pad in getattr(fp, "pads", ()) or ():
-        x = float(getattr(pad, "x_mils", 0.0))
-        y = float(getattr(pad, "y_mils", 0.0))
-        w = float(getattr(pad, "top_x_size_mils", getattr(pad, "x_size_mils", 40.0)))
-        h = float(getattr(pad, "top_y_size_mils", getattr(pad, "y_size_mils", 40.0)))
-        hole = float(getattr(pad, "hole_size_mils", 0.0))
-        rot = float(getattr(pad, "rotation", 0.0))
+        x = float(getattr(pad, "x_mils", 0.0) or 0.0)
+        y = float(getattr(pad, "y_mils", 0.0) or 0.0)
+        raw_w = getattr(pad, "top_width", None)
+        raw_h = getattr(pad, "top_height", None)
+        if raw_w is not None:
+            w = float(raw_w) / 10000.0
+        else:
+            w = float(getattr(pad, "size_x", 400000)) / 10000.0
+        if raw_h is not None:
+            h = float(raw_h) / 10000.0
+        else:
+            h = float(getattr(pad, "size_y", 400000)) / 10000.0
+        hole = float(getattr(pad, "hole_size_mils", 0.0) or 0.0)
+        rot = float(getattr(pad, "rotation", 0.0) or 0.0)
         shape_raw = getattr(pad, "top_shape", getattr(pad, "shape", 1))
         shape_val = int(shape_raw.value) if hasattr(shape_raw, "value") else int(shape_raw or 1)
         layer_raw = getattr(pad, "layer", PcbLayer.TOP)
@@ -76,11 +84,11 @@ def _extract_fp_2d(fp) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list
         layer_val = int(layer_raw.value) if hasattr(layer_raw, "value") else int(layer_raw or 33)
         tracks_2d.append(
             {
-                "x1": float(getattr(tr, "x1_mils", 0.0)),
-                "y1": float(getattr(tr, "y1_mils", 0.0)),
-                "x2": float(getattr(tr, "x2_mils", 0.0)),
-                "y2": float(getattr(tr, "y2_mils", 0.0)),
-                "w": max(2.0, float(getattr(tr, "width_mils", 5.0))),
+                "x1": float(getattr(tr, "start_x_mils", getattr(tr, "x1_mils", 0.0)) or 0.0),
+                "y1": float(getattr(tr, "start_y_mils", getattr(tr, "y1_mils", 0.0)) or 0.0),
+                "x2": float(getattr(tr, "end_x_mils", getattr(tr, "x2_mils", 0.0)) or 0.0),
+                "y2": float(getattr(tr, "end_y_mils", getattr(tr, "y2_mils", 0.0)) or 0.0),
+                "w": max(2.0, float(getattr(tr, "width_mils", 5.0) or 5.0)),
                 "layer": layer_val,
             }
         )
@@ -90,11 +98,11 @@ def _extract_fp_2d(fp) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list
         layer_val = int(layer_raw.value) if hasattr(layer_raw, "value") else int(layer_raw or 33)
         arcs_2d.append(
             {
-                "cx": float(getattr(arc, "x_mils", getattr(arc, "center_x_mils", 0.0))),
-                "cy": float(getattr(arc, "y_mils", getattr(arc, "center_y_mils", 0.0))),
-                "r": max(1.0, float(getattr(arc, "radius_mils", 10.0))),
-                "sa": float(getattr(arc, "start_angle", 0.0)),
-                "ea": float(getattr(arc, "end_angle", 360.0)),
+                "cx": float(getattr(arc, "center_x_mils", getattr(arc, "x_mils", 0.0)) or 0.0),
+                "cy": float(getattr(arc, "center_y_mils", getattr(arc, "y_mils", 0.0)) or 0.0),
+                "r": max(1.0, float(getattr(arc, "radius_mils", 10.0) or 10.0)),
+                "sa": float(getattr(arc, "start_angle", 0.0) or 0.0),
+                "ea": float(getattr(arc, "end_angle", 360.0) or 360.0),
                 "layer": layer_val,
             }
         )
@@ -203,6 +211,7 @@ def attach_step_to_intlib(
         modified = False
         for pcb_p in pcb_paths:
             plib = AltiumPcbLib(pcb_p)
+            builder = plib._ensure_authoring_builder()
             fp = None
             if footprint_name:
                 for cand in plib.footprints:
@@ -216,14 +225,35 @@ def attach_step_to_intlib(
 
             target_fp_name = fp.name
             if replace_existing:
-                for body in list(getattr(fp, "component_bodies", ()) or ()):
-                    try:
-                        fp.remove_object(body)
-                    except Exception:
-                        try:
-                            fp.objects.remove(body)
-                        except Exception:
-                            pass
+                old_bodies = list(getattr(fp, "component_bodies", ()) or ())
+                old_body_ptrs = {id(b) for b in old_bodies}
+                old_model_ids = {
+                    str(getattr(b, "model_id", "") or "").strip().upper()
+                    for b in old_bodies
+                    if getattr(b, "model_id", None)
+                }
+                if old_body_ptrs:
+                    if hasattr(fp, "component_bodies") and isinstance(fp.component_bodies, list):
+                        fp.component_bodies[:] = [
+                            b for b in fp.component_bodies if id(b) not in old_body_ptrs
+                        ]
+                    if hasattr(fp, "_record_order") and isinstance(fp._record_order, list):
+                        fp._record_order[:] = [
+                            rec for rec in fp._record_order if id(rec) not in old_body_ptrs
+                        ]
+                if old_model_ids and hasattr(builder, "_embedded_models"):
+                    still_used = {
+                        str(getattr(b, "model_id", "") or "").strip().upper()
+                        for other_fp in plib.footprints
+                        for b in getattr(other_fp, "component_bodies", ()) or ()
+                        if getattr(b, "model_id", None)
+                    }
+                    unused_ids = old_model_ids - still_used
+                    builder._embedded_models[:] = [
+                        spec
+                        for spec in builder._embedded_models
+                        if str(getattr(spec.model, "id", "") or "").strip().upper() not in unused_ids
+                    ]
 
             loc_x_mils = float(offset_x_mm) * MM_TO_MILS
             loc_y_mils = float(offset_y_mm) * MM_TO_MILS
