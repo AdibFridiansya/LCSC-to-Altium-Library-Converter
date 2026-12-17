@@ -852,6 +852,8 @@ def render_3d_with_footprint(
     yaw_deg: float = -38.0,
     pitch_deg: float = 32.0,
     zoom: float = 1.0,
+    pan_x_px: float = 0.0,
+    pan_y_px: float = 0.0,
     supersample: int = 1,
 ) -> Image.Image:
     """Render 3D PCB footprint plane (Z=0) together with transformed 3D STEP model."""
@@ -921,7 +923,8 @@ def render_3d_with_footprint(
     R_cam = (Rx_cam @ Rz_cam).astype(np.float32)
 
     scale = (min(rw, rh) * 0.42 * float(zoom)) / scene_radius
-    cx_px, cy_px = rw * 0.5, rh * 0.5
+    cx_px = rw * 0.5 + float(pan_x_px) * ss
+    cy_px = rh * 0.5 + float(pan_y_px) * ss
 
     def proj(pt3: np.ndarray) -> tuple[float, float, float]:
         q = (pt3 - scene_center) @ R_cam.T

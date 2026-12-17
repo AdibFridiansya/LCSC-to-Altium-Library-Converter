@@ -595,10 +595,16 @@ class LcscToIntLibApp(ctk.CTk):
         self._a3d_yaw = -38.0
         self._a3d_pitch = 32.0
         self._a3d_zoom = 1.0
+        self._a3d_zoom_target = 1.0
+        self._a3d_pan_x = 0.0
+        self._a3d_pan_y = 0.0
         self._a3d_drag_last: tuple[int, int] | None = None
+        self._a3d_pan_last: tuple[int, int] | None = None
         self._a3d_drag_after: str | None = None
         self._a3d_hq_after: str | None = None
+        self._a3d_zoom_anim_after: str | None = None
         self._a3d_resize_after: str | None = None
+        self._a3d_canvas_img_id: int | None = None
 
         self._init_ttk_styles()
         self._build_ui()
@@ -3347,7 +3353,7 @@ class LcscToIntLibApp(ctk.CTk):
             ).grid(row=0, column=c_i, padx=(0, 4))
 
         self.lbl_a3d_dims = ctk.CTkLabel(
-            cam_bar, text="Drag: Rotate  •  Scroll: Zoom", anchor="e",
+            cam_bar, text="Left: Rotate  •  Right: Pan  •  Scroll: Zoom", anchor="e",
             font=ctk.CTkFont(family=FONT_MONO, size=10), text_color=TEXT_SECONDARY,
         )
         self.lbl_a3d_dims.grid(row=0, column=5, sticky="e")
@@ -3360,6 +3366,12 @@ class LcscToIntLibApp(ctk.CTk):
         self.a3d_canvas.bind("<ButtonPress-1>", self._a3d_on_press)
         self.a3d_canvas.bind("<B1-Motion>", self._a3d_on_drag)
         self.a3d_canvas.bind("<ButtonRelease-1>", self._a3d_on_release)
+        self.a3d_canvas.bind("<ButtonPress-3>", self._a3d_on_pan_press)
+        self.a3d_canvas.bind("<B3-Motion>", self._a3d_on_pan_drag)
+        self.a3d_canvas.bind("<ButtonRelease-3>", self._a3d_on_pan_release)
+        self.a3d_canvas.bind("<ButtonPress-2>", self._a3d_on_pan_press)
+        self.a3d_canvas.bind("<B2-Motion>", self._a3d_on_pan_drag)
+        self.a3d_canvas.bind("<ButtonRelease-2>", self._a3d_on_pan_release)
         self.a3d_canvas.bind("<Double-Button-1>", lambda _e: self._a3d_set_camera(-38.0, 32.0))
         self.a3d_canvas.bind("<MouseWheel>", self._a3d_on_wheel)
         self.a3d_canvas.bind("<Configure>", self._a3d_on_configure)
@@ -3409,9 +3421,18 @@ class LcscToIntLibApp(ctk.CTk):
         self._a3d_render(hq=True)
 
     def _a3d_set_camera(self, yaw: float, pitch: float) -> None:
+        if self._a3d_zoom_anim_after:
+            try:
+                self.after_cancel(self._a3d_zoom_anim_after)
+            except Exception:
+                pass
+            self._a3d_zoom_anim_after = None
         self._a3d_yaw = yaw
         self._a3d_pitch = pitch
         self._a3d_zoom = 1.0
+        self._a3d_zoom_target = 1.0
+        self._a3d_pan_x = 0.0
+        self._a3d_pan_y = 0.0
         self._a3d_render(hq=True)
 
     def _a3d_sync_save_btn(self) -> None:
@@ -3545,11 +3566,22 @@ class LcscToIntLibApp(ctk.CTk):
             yaw_deg=self._a3d_yaw,
             pitch_deg=self._a3d_pitch,
             zoom=self._a3d_zoom,
+            pan_x_px=self._a3d_pan_x,
+            pan_y_px=self._a3d_pan_y,
             supersample=2 if hq else 1,
         )
         photo = ImageTk.PhotoImage(img)
-        self.a3d_canvas.delete("all")
-        self.a3d_canvas.create_image(cw // 2, ch // 2, image=photo, anchor="center")
+        if self._a3d_canvas_img_id is not None:
+            try:
+                self.a3d_canvas.itemconfigure(self._a3d_canvas_img_id, image=photo)
+                self.a3d_canvas.coords(self._a3d_canvas_img_id, cw // 2, ch // 2)
+            except tk.TclError:
+                self._a3d_canvas_img_id = None
+        if self._a3d_canvas_img_id is None:
+            self.a3d_canvas.delete("all")
+            self._a3d_canvas_img_id = self.a3d_canvas.create_image(
+                cw // 2, ch // 2, image=photo, anchor="center"
+            )
         self._a3d_photo = photo
 
     def _a3d_on_press(self, event) -> None:
@@ -3579,10 +3611,61 @@ class LcscToIntLibApp(ctk.CTk):
                 pass
         self._a3d_hq_after = self.after(80, lambda: self._a3d_render(hq=True))
 
+    def _a3d_on_pan_press(self, event) -> None:
+        self._a3d_pan_last = (event.x, event.y)
+        if self._a3d_hq_after:
+            try:
+                self.after_cancel(self._a3d_hq_after)
+            except Exception:
+                pass
+            self._a3d_hq_after = None
+
+    def _a3d_on_pan_drag(self, event) -> None:
+        if self._a3d_pan_last is None:
+            return
+        dx = event.x - self._a3d_pan_last[0]
+        dy = event.y - self._a3d_pan_last[1]
+        self._a3d_pan_last = (event.x, event.y)
+        self._a3d_pan_x += dx
+        self._a3d_pan_y += dy
+        if self._a3d_drag_after is None:
+            self._a3d_drag_after = self.after(16, self._a3d_run_drag)
+
+    def _a3d_on_pan_release(self, _event) -> None:
+        self._a3d_pan_last = None
+        if self._a3d_hq_after:
+            try:
+                self.after_cancel(self._a3d_hq_after)
+            except Exception:
+                pass
+        self._a3d_hq_after = self.after(80, lambda: self._a3d_render(hq=True))
+
     def _a3d_on_wheel(self, event) -> None:
-        factor = 1.12 if event.delta > 0 else (1.0 / 1.12)
-        self._a3d_zoom = max(0.4, min(4.0, self._a3d_zoom * factor))
-        self._a3d_render(hq=True)
+        if getattr(event, "delta", 0):
+            notches = float(event.delta) / 120.0
+        else:
+            notches = 1.0 if getattr(event, "num", 4) == 4 else -1.0
+        self._a3d_zoom_target = max(0.35, min(6.0, self._a3d_zoom_target * (1.14 ** notches)))
+        if self._a3d_hq_after:
+            try:
+                self.after_cancel(self._a3d_hq_after)
+            except Exception:
+                pass
+            self._a3d_hq_after = None
+        if self._a3d_zoom_anim_after is None:
+            self._a3d_zoom_anim_after = self.after(12, self._a3d_step_zoom)
+
+    def _a3d_step_zoom(self) -> None:
+        self._a3d_zoom_anim_after = None
+        diff = self._a3d_zoom_target - self._a3d_zoom
+        if abs(diff) <= 0.003 * max(1.0, self._a3d_zoom):
+            self._a3d_zoom = self._a3d_zoom_target
+            self._a3d_render(hq=False)
+            self._a3d_hq_after = self.after(90, lambda: self._a3d_render(hq=True))
+            return
+        self._a3d_zoom += diff * 0.38
+        self._a3d_render(hq=False)
+        self._a3d_zoom_anim_after = self.after(16, self._a3d_step_zoom)
 
     def _a3d_on_configure(self, _event=None) -> None:
         if self._a3d_resize_after:
