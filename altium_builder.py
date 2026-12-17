@@ -619,6 +619,135 @@ def _apply_altium_native_style(parsed: ParsedSymbol, meta) -> None:
             pin.length_mils = max(target_pin_len, round(pin.length_mils / 100.0) * 100.0)
 
 
+def _apply_symbol_body_spacing(
+    parsed: ParsedSymbol,
+    *,
+    extra_width_mils: float = 0.0,
+    auto_widen: bool = True,
+) -> None:
+    """Widen boxed schematic symbols cleanly on the 100-mil grid so left/right pin names never collide.
+
+    Only adjusts horizontal body width (and shifts left/right pins & edge-attached markers symmetrically
+    in 100-mil grid steps). Pin numbers, names, and electrical types are never modified.
+    """
+    if not parsed.rects or not parsed.pins:
+        return
+
+    # Group rectangles by part_id
+    part_ids = sorted({r.part_id for r in parsed.rects})
+    for pid in part_ids:
+        part_rects = [r for r in parsed.rects if r.part_id == pid]
+        if not part_rects:
+            continue
+        # Primary body rectangle = largest area rect for this part
+        main_r = max(
+            part_rects,
+            key=lambda r: abs(r.x2_mils - r.x1_mils) * abs(r.y2_mils - r.y1_mils),
+        )
+        rx_min = min(main_r.x1_mils, main_r.x2_mils)
+        rx_max = max(main_r.x1_mils, main_r.x2_mils)
+        cur_w = rx_max - rx_min
+        if cur_w < 40.0:
+            continue
+        cx = (rx_min + rx_max) * 0.5
+
+        part_pins = [p for p in parsed.pins if p.part_id == pid]
+        left_pins = [
+            p for p in part_pins
+            if abs(p.body_x_mils - rx_min) <= 35.0 or (p.orientation_deg == 180 and p.body_x_mils < cx)
+        ]
+        right_pins = [
+            p for p in part_pins
+            if abs(p.body_x_mils - rx_max) <= 35.0 or (p.orientation_deg == 0 and p.body_x_mils > cx)
+        ]
+
+        # 1. Auto-widen when BOTH left & right pins exist so their inner labels never overlap
+        auto_delta = 0.0
+        if auto_widen and left_pins and right_pins:
+            max_l_ch = max(
+                (len((p.name or "").strip()) for p in left_pins if p.name_visible and (p.name or "").strip()),
+                default=0,
+            )
+            max_r_ch = max(
+                (len((p.name or "").strip()) for p in right_pins if p.name_visible and (p.name or "").strip()),
+                default=0,
+            )
+            if max_l_ch > 0 and max_r_ch > 0:
+                # ~65 mil per char + inner margins + generous center gap
+                needed_w = (max_l_ch + max_r_ch) * 65.0 + 300.0
+                if needed_w > cur_w:
+                    auto_delta = needed_w - cur_w
+
+        # 2. Combine auto-widen + user manual spacing (snapped to 100-mil per side = 200-mil steps)
+        total_delta = auto_delta + float(extra_width_mils)
+        if abs(total_delta) < 1.0:
+            continue
+
+        if total_delta > 0:
+            side_shift = math.ceil((total_delta * 0.5) / 100.0) * 100.0
+        else:
+            # Allow shrinking cleanly without collapsing below 200 mil total width
+            max_shrink_each = max(0.0, math.floor(((cur_w - 200.0) * 0.5) / 100.0) * 100.0)
+            side_shift = -min(max_shrink_each, math.ceil((abs(total_delta) * 0.5) / 100.0) * 100.0)
+
+        if abs(side_shift) < 1.0:
+            continue
+
+        # Widen all rectangles for this part symmetrically
+        for r in part_rects:
+            if r.x1_mils <= r.x2_mils:
+                r.x1_mils -= side_shift
+                r.x2_mils += side_shift
+            else:
+                r.x2_mils -= side_shift
+                r.x1_mils += side_shift
+
+        # Shift left-side & right-side pins symmetrically (keeps 100-mil grid alignment intact!)
+        left_set = {id(p) for p in left_pins}
+        right_set = {id(p) for p in right_pins}
+        for p in part_pins:
+            if id(p) in left_set:
+                p.body_x_mils -= side_shift
+            elif id(p) in right_set:
+                p.body_x_mils += side_shift
+
+        # Shift inner markers (e.g. Pin-1 dot, edge arcs, edge labels) along with their side
+        for e in parsed.ellipses:
+            if e.part_id != pid:
+                continue
+            if e.cx_mils < cx - 5.0:
+                e.cx_mils -= side_shift
+            elif e.cx_mils > cx + 5.0:
+                e.cx_mils += side_shift
+
+        for a in parsed.arcs:
+            if a.part_id != pid:
+                continue
+            if a.cx_mils < cx - 5.0:
+                a.cx_mils -= side_shift
+            elif a.cx_mils > cx + 5.0:
+                a.cx_mils += side_shift
+
+        for t in parsed.texts:
+            if t.part_id != pid:
+                continue
+            if t.x_mils < cx - 5.0:
+                t.x_mils -= side_shift
+            elif t.x_mils > cx + 5.0:
+                t.x_mils += side_shift
+
+        for pg in parsed.polys:
+            if pg.part_id != pid:
+                continue
+            pg.points_mils = [
+                (
+                    (px - side_shift) if px < cx - 5.0 else ((px + side_shift) if px > cx + 5.0 else px),
+                    py,
+                )
+                for px, py in pg.points_mils
+            ]
+
+
 def _compute_symbol_bounds(
     parsed: ParsedSymbol, *, include_pin_tips: bool = False
 ) -> tuple[float, float, float, float]:
@@ -654,10 +783,16 @@ def _build_schlib(
     footprint_name: str,
     *,
     altium_native_style: bool = True,
+    extra_sym_width_mils: float = 0.0,
 ) -> AltiumSchLib:
     meta = bundle.meta
     if altium_native_style:
         _apply_altium_native_style(parsed, meta)
+    _apply_symbol_body_spacing(
+        parsed,
+        extra_width_mils=extra_sym_width_mils,
+        auto_widen=altium_native_style,
+    )
 
     schlib = AltiumSchLib(show_comments_designators=True)
     desc = _sanitize_cp1252(meta.description) or _sanitize_cp1252(
@@ -1182,6 +1317,7 @@ def build_preview_symbol(
     bundle: ComponentBundle,
     *,
     altium_native_style: bool = True,
+    extra_sym_width_mils: float = 0.0,
 ):
     """Build an in-memory EasyEDA AltiumSymbol for live schematic preview in the UI."""
     meta = bundle.meta
@@ -1194,6 +1330,7 @@ def build_preview_symbol(
         symbol_display_name=meta.title or meta.mpn or meta.lcsc_id,
         footprint_name="PREVIEW_FP",
         altium_native_style=altium_native_style,
+        extra_sym_width_mils=extra_sym_width_mils,
     )
     return schlib.symbols[0], parsed_sym
 
@@ -1441,6 +1578,7 @@ def build_intlib(
     altium_native_style: bool = True,
     extra_rot_z_deg: float = 0.0,
     extra_z_offset_mm: float = 0.0,
+    extra_sym_width_mils: float = 0.0,
     celestial_template: CelestialTemplate | None = None,
     celestial_pin_map: PinMappingResult | None = None,
     datasheet_output_dir: Path | str | None = None,
@@ -1481,6 +1619,7 @@ def build_intlib(
             symbol_display_name=symbol_display_name,
             footprint_name=footprint_name,
             altium_native_style=altium_native_style,
+            extra_sym_width_mils=extra_sym_width_mils,
         )
     pcblib, metrics = _build_pcblib(
         bundle,
